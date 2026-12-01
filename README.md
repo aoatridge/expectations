@@ -2,47 +2,58 @@
 
 Folder-scoped, fail-closed `EXPECTATIONS.md` toolkit and multi-harness skill installer for coding agents (Claude Code, Codex, Cursor, and custom harnesses).
 
-Zero third-party dependencies — built with Python 3 stdlib and a thin POSIX `install.sh` bootstrapper.
+Zero third-party dependencies — built with Python 3 stdlib and a thin POSIX `install.sh` bootstrapper (requires only `sh`, `curl`, and `python3`; no Node, npm, or `git clone` step).
 
-## Quickstart: Install & Uninstall
+## Quickstart: One-Line Install & Uninstall
 
 ### Install
 
 ```sh
-# Auto-detect installed harnesses (~/.claude, ~/.codex, ~/.cursor)
-./install.sh
-
-# Or target specific harnesses, all harnesses, or a custom directory
-./install.sh --harnesses claude,codex
-./install.sh --all
-./install.sh --target my-agent=/path/to/my-agent/skills
-
-# Preview without modifying any files
-./install.sh --dry-run
-
-# Copy files instead of symlinking from the canonical store
-./install.sh --mode copy
-
-# Link directly to a local checkout for development
-./install.sh --editable /path/to/expectations
+curl -sSL https://raw.githubusercontent.com/aoatridge/expectations/main/install.sh | sh
 ```
 
-The installer places a canonical copy and `manifest.json` in `~/.local/share/expectations` (or `$XDG_DATA_HOME/expectations`), installs a CLI shim at `~/.local/bin/expectations-ctl`, and links (or copies) `initialize-expectations` into each selected harness.
+By default, the installer auto-detects installed harnesses (`~/.claude`, `~/.codex`, `~/.cursor`), places a canonical copy and `manifest.json` in `~/.local/share/expectations` (or `$XDG_DATA_HOME/expectations`), installs a CLI shim at `~/.local/bin/expectations-ctl`, and links `initialize-expectations` into each detected harness.
 
-### Check Status & Zero-Residue Uninstall
+Pass installer flags through `sh -s --` to customize targets or mode:
 
 ```sh
-expectations-ctl status
-expectations-ctl status --json
+# Target specific harnesses, all harnesses, or a custom directory
+curl -sSL https://raw.githubusercontent.com/aoatridge/expectations/main/install.sh | sh -s -- --harnesses claude,codex
+curl -sSL https://raw.githubusercontent.com/aoatridge/expectations/main/install.sh | sh -s -- --all
+curl -sSL https://raw.githubusercontent.com/aoatridge/expectations/main/install.sh | sh -s -- --target my-agent=/path/to/my-agent/skills
 
-# Preview uninstall
-expectations-ctl uninstall --dry-run
+# Preview without modifying any files
+curl -sSL https://raw.githubusercontent.com/aoatridge/expectations/main/install.sh | sh -s -- --dry-run
 
-# Verify ownership (symlink targets / SHA-256 hashes) and remove all managed files & empty created dirs
+# Copy files instead of symlinking from the canonical store
+curl -sSL https://raw.githubusercontent.com/aoatridge/expectations/main/install.sh | sh -s -- --mode copy
+```
+
+### Zero-Residue Uninstall
+
+```sh
 expectations-ctl uninstall
 ```
 
-`uninstall` fails closed if a managed target was repointed or edited by hand (pass `--force` to override). It never modifies user prompt files (`CLAUDE.md`, `AGENTS.md`, etc.) or project `EXPECTATIONS.md` files.
+(If `~/.local/bin` is not yet on your `PATH`, run `~/.local/bin/expectations-ctl uninstall`.)
+
+`uninstall` verifies ownership (symlink targets / SHA-256 hashes) and removes every file, symlink, manifest, and empty directory created by the installer in one command. It fails closed if a managed target was repointed or edited by hand (pass `--force` to override), and never modifies user prompt files (`CLAUDE.md`, `AGENTS.md`, etc.) or project `EXPECTATIONS.md` files.
+
+```sh
+# Inspect installation status or preview uninstall
+expectations-ctl status
+expectations-ctl status --json
+expectations-ctl uninstall --dry-run
+```
+
+### Local / Editable Install (from a clone)
+
+When developing locally inside a clone of this repository, `./install.sh` uses your local checkout directly without fetching from GitHub:
+
+```sh
+./install.sh
+./install.sh --editable /path/to/expectations
+```
 
 ## How `EXPECTATIONS.md` Works
 

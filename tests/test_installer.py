@@ -1,11 +1,14 @@
 """End-to-end tests for bin/expectations-ctl and install.sh in isolated homes."""
 
+import functools
+import http.server
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -580,6 +583,244 @@ class InstallerTests(unittest.TestCase):
         status = json.loads(self.run_ctl_at(shim, ["status", "--json"], env).stdout)
         self.assertEqual(status["version"], "0.1.0")
         self.assertEqual(status["targets"][0]["status"], "ok")
+
+    # --- Remote curl-pipe-sh installer tests ---
+
+    def start_http_repo_server(self, directory: Path) -> str:
+        """Serve directory over loopback HTTP for hermetic curl-pipe-sh testing."""
+        class QuietHandler(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:
+                return
+
+        handler = functools.partial(QuietHandler, directory=str(directory))
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def _shutdown() -> None:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        self.addCleanup(_shutdown)
+        return f"http://127.0.0.1:{port}"
+
+    def test_curl_pipe_sh_remote_install_functional_and_zero_residue_uninstall(self):
+        root, home, env = self.make_sandbox()
+        tmp_dir = root / "tmp"
+        tmp_dir.mkdir()
+        env["TMPDIR"] = str(tmp_dir)
+
+        (home / ".claude").mkdir()
+        claude_md = home / ".claude" / "CLAUDE.md"
+        claude_md.write_text("# user claude prompt\n", encoding="utf-8")
+        before = snapshot_tree(home)
+
+        base_url = self.start_http_repo_server(REPO_ROOT)
+        env["EXPECTATIONS_RAW_BASE_URL"] = base_url
+
+        # Simulate true `curl -sSL <url>/install.sh | sh` from an unrelated directory
+        proc = subprocess.run(
+            ["sh", "-c", f'curl -sSL "{base_url}/install.sh" | sh'],
+            cwd=str(root),
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        # Zero leftover temp files from install.sh
+        self.assertEqual(list(tmp_dir.iterdir()), [])
+
+        # Installed shim, store, and skill target are present and functional
+        shim = home / ".local" / "bin" / "expectations-ctl"
+        self.assertTrue(shim.is_symlink())
+        claude_skill = home / ".claude" / "skills" / "initialize-expectations"
+        self.assertTrue(claude_skill.is_symlink())
+        self.assertTrue((claude_skill / "SKILL.md").is_file())
+        self.assertTrue((claude_skill / "agents" / "openai.yaml").is_file())
+        self.assertTrue((claude_skill / "scripts" / "initialize_expectations.py").is_file())
+
+        status = subprocess.run(
+            [str(shim), "status", "--json"],
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(status.returncode, 0, status.stderr)
+        status_data = json.loads(status.stdout)
+        self.assertTrue(status_data["installed"])
+        self.assertEqual(status_data["source"]["kind"], "remote")
+        self.assertIsNone(status_data["source"]["path"])
+        self.assertEqual(status_data["source"]["raw_base_url"], base_url)
+        self.assertEqual(status_data["source"]["remote_url"], "https://github.com/aoatridge/expectations.git")
+        self.assertEqual(status_data["cli_shim"]["status"], "ok")
+        self.assertEqual({t["harness"] for t in status_data["targets"]}, {"claude"})
+
+        # Verify installed CLI subcommands work end-to-end
+        instr = subprocess.run(
+            [str(shim), "print-global-instruction", "--harness", "claude"],
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(instr.returncode, 0, instr.stderr)
+        self.assertIn("EXPECTATIONS.md files contain mandatory", instr.stdout)
+
+        # Verify installed skill script works on a sample workspace
+        workspace = root / "sample_ws"
+        workspace.mkdir()
+        init_script = claude_skill / "scripts" / "initialize_expectations.py"
+        init_proc = subprocess.run(
+            [
+                sys.executable,
+                str(init_script),
+                ".",
+                "--root",
+                str(workspace),
+                "--category",
+                "Testing",
+                "--subject",
+                "smoke-rule",
+                "--expectation",
+                "Run unittest before finishing.",
+            ],
+            cwd=str(workspace),
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(init_proc.returncode, 0, init_proc.stderr)
+        self.assertTrue((workspace / "EXPECTATIONS.md").is_file())
+
+        # Global prompt file untouched
+        self.assertEqual(claude_md.read_text(encoding="utf-8"), "# user claude prompt\n")
+
+        # One-command zero-residue uninstall via the installed shim itself
+        uninstall = subprocess.run(
+            [str(shim), "uninstall"],
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(uninstall.returncode, 0, uninstall.stderr)
+        self.assertEqual(snapshot_tree(home), before)
+        self.assertEqual(claude_md.read_text(encoding="utf-8"), "# user claude prompt\n")
+
+    def test_curl_pipe_sh_with_args_remote_update_and_standalone_script(self):
+        root, home, env = self.make_sandbox()
+        tmp_dir = root / "tmp"
+        tmp_dir.mkdir()
+        env["TMPDIR"] = str(tmp_dir)
+        before = snapshot_tree(home)
+
+        # Copy repo files to a mutable directory served over HTTP
+        served = root / "served_repo"
+        served.mkdir()
+        shutil.copy2(REPO_ROOT / "install.sh", served / "install.sh")
+        shutil.copy2(REPO_ROOT / "VERSION", served / "VERSION")
+        (served / "bin").mkdir()
+        shutil.copy2(REPO_ROOT / "bin" / "expectations-ctl", served / "bin" / "expectations-ctl")
+        shutil.copytree(REPO_ROOT / "skills", served / "skills")
+
+        base_url = self.start_http_repo_server(served)
+        env["EXPECTATIONS_RAW_BASE_URL"] = base_url
+        env["EXPECTATIONS_REMOTE_URL"] = ""
+
+        # Pipe with arguments via `sh -s -- --all --mode copy`
+        proc = subprocess.run(
+            ["sh", "-c", f'curl -sSL "{base_url}/install.sh" | sh -s -- --all --mode copy'],
+            cwd=str(root),
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(list(tmp_dir.iterdir()), [])
+
+        shim = home / ".local" / "bin" / "expectations-ctl"
+        self.assertTrue(shim.is_file())
+        for sub in (".claude", ".codex", ".cursor"):
+            self.assertTrue((home / sub / "skills" / "initialize-expectations" / "SKILL.md").is_file())
+
+        # Bump served version and verify HTTP fallback update works
+        (served / "VERSION").write_text("0.2.0\n", encoding="utf-8")
+        upd = subprocess.run(
+            [str(shim), "update"],
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(upd.returncode, 0, upd.stderr)
+        self.assertIn("Updated expectations 0.1.0 -> 0.2.0", upd.stdout)
+
+        # Zero-residue uninstall
+        uninstall = subprocess.run(
+            [str(shim), "uninstall"],
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(uninstall.returncode, 0, uninstall.stderr)
+        self.assertEqual(snapshot_tree(home), before)
+
+        # Standalone install.sh (not inside a clone) also fetches remotely
+        standalone = root / "standalone_install.sh"
+        shutil.copy2(REPO_ROOT / "install.sh", standalone)
+        proc2 = subprocess.run(
+            ["sh", str(standalone), "--harnesses", "cursor"],
+            cwd=str(root),
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        self.assertEqual(list(tmp_dir.iterdir()), [])
+        self.assertTrue((home / ".cursor" / "skills" / "initialize-expectations" / "SKILL.md").is_file())
+
+        self.assertEqual(
+            subprocess.run([str(shim), "uninstall"], env=env, check=False, capture_output=True, text=True).returncode,
+            0,
+        )
+        self.assertEqual(snapshot_tree(home), before)
+
+    def test_curl_pipe_sh_fails_closed_and_cleans_temp_dir_on_http_error(self):
+        root, home, env = self.make_sandbox()
+        tmp_dir = root / "tmp"
+        tmp_dir.mkdir()
+        env["TMPDIR"] = str(tmp_dir)
+        (home / ".claude").mkdir()
+        before = snapshot_tree(home)
+
+        # Serve a directory that has install.sh but is missing bin/expectations-ctl (404)
+        broken_served = root / "broken_repo"
+        broken_served.mkdir()
+        shutil.copy2(REPO_ROOT / "install.sh", broken_served / "install.sh")
+        base_url = self.start_http_repo_server(broken_served)
+        env["EXPECTATIONS_RAW_BASE_URL"] = base_url
+
+        proc = subprocess.run(
+            ["sh", "-c", f'curl -sSL "{base_url}/install.sh" | sh'],
+            cwd=str(root),
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("failed to fetch", proc.stderr)
+        self.assertEqual(list(tmp_dir.iterdir()), [])
+        self.assertEqual(snapshot_tree(home), before)
 
 
 if __name__ == "__main__":

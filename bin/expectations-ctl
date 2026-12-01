@@ -12,6 +12,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,13 @@ SKILL_NAME = "initialize-expectations"
 MANIFEST_SCHEMA_VERSION = 1
 IGNORED_NAMES = {".DS_Store", "__pycache__"}
 IGNORED_SUFFIXES = (".pyc", ".pyo")
+REMOTE_PAYLOAD_FILES = (
+    "VERSION",
+    "bin/expectations-ctl",
+    "skills/initialize-expectations/SKILL.md",
+    "skills/initialize-expectations/agents/openai.yaml",
+    "skills/initialize-expectations/scripts/initialize_expectations.py",
+)
 
 KNOWN_HARNESSES: dict[str, tuple[str, str]] = {
     "claude": (".claude", "skills"),
@@ -410,9 +419,14 @@ def cmd_install(args: argparse.Namespace) -> int:
         ctl_target = store_dir / "bin" / "expectations-ctl"
         skill_target = store_dir / "skills" / SKILL_NAME
 
+    install_source_kind = os.environ.get("EXPECTATIONS_INSTALL_SOURCE_KIND", "").strip()
+    is_remote_install = (not editable) and (install_source_kind == "remote")
+    raw_base_url = os.environ.get("EXPECTATIONS_INSTALL_RAW_BASE_URL", "").strip() or None
+
     if args.dry_run:
+        source_display = raw_base_url if is_remote_install and raw_base_url else str(source_root)
         print(f"[dry-run] Would install {PACKAGE_NAME} {version} (mode={mode}, editable={editable})")
-        print(f"[dry-run] Source: {source_root}")
+        print(f"[dry-run] Source: {source_display}")
         print(f"[dry-run] Store:  {store_dir}")
         print(f"[dry-run] CLI:    {cli_shim} -> {ctl_target if mode == 'symlink' else '(copy)'}")
         for harness, target_path in targets:
@@ -508,7 +522,27 @@ def cmd_install(args: argparse.Namespace) -> int:
                 }
             )
 
-    git_meta = detect_git_metadata(source_root)
+    if is_remote_install:
+        remote_url = os.environ.get("EXPECTATIONS_INSTALL_REMOTE_URL", "").strip() or None
+        remote_ref = os.environ.get("EXPECTATIONS_INSTALL_GIT_REF", "").strip() or None
+        source_record: dict[str, Any] = {
+            "kind": "remote",
+            "path": None,
+            "git_commit": None,
+            "git_ref": remote_ref,
+            "remote_url": remote_url,
+            "raw_base_url": raw_base_url,
+        }
+    else:
+        git_meta = detect_git_metadata(source_root)
+        source_record = {
+            "kind": "editable" if editable else "local",
+            "path": str(source_root),
+            "git_commit": git_meta["git_commit"],
+            "git_ref": git_meta["git_ref"],
+            "remote_url": git_meta["remote_url"],
+        }
+
     manifest: dict[str, Any] = {
         "schema_version": MANIFEST_SCHEMA_VERSION,
         "package": PACKAGE_NAME,
@@ -516,13 +550,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         "installed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "mode": mode,
         "editable": editable,
-        "source": {
-            "kind": "editable" if editable else "local",
-            "path": str(source_root),
-            "git_commit": git_meta["git_commit"],
-            "git_ref": git_meta["git_ref"],
-            "remote_url": git_meta["remote_url"],
-        },
+        "source": source_record,
         "store_dir": str(store_dir),
         "cli_shim": cli_shim_record,
         "targets": target_records,
@@ -656,9 +684,11 @@ def cmd_status(args: argparse.Namespace) -> int:
         return 0
 
     source = manifest.get("source", {})
+    source_display = source.get("path") or source.get("remote_url") or source.get("raw_base_url") or "unknown"
+    commit_or_ref = source.get("git_commit") or source.get("git_ref") or "uncommitted"
     print(f"Status:   installed ({PACKAGE_NAME} {manifest.get('version', 'unknown')})")
     print(f"Mode:     {manifest.get('mode')} (editable={manifest.get('editable')})")
-    print(f"Source:   {source.get('path')} (commit={source.get('git_commit') or 'uncommitted'})")
+    print(f"Source:   {source_display} (commit={commit_or_ref})")
     print(f"Store:    {store_dir}")
     if cli_shim_entry:
         suffix = f" ({cli_error})" if cli_error else ""
@@ -794,6 +824,31 @@ def stage_update_source(
 
     if requested_ref is not None:
         raise ControllerError("--ref requires a Git-backed source repository.")
+
+    raw_base_url = source_meta.get("raw_base_url")
+    if raw_base_url:
+        staged_remote = staging_parent / "remote"
+        base = str(raw_base_url).rstrip("/")
+        for rel_path in REMOTE_PAYLOAD_FILES:
+            url = f"{base}/{rel_path}"
+            dest = staged_remote / rel_path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with urllib.request.urlopen(url, timeout=30) as response:
+                    dest.write_bytes(response.read())
+            except (urllib.error.URLError, OSError) as error:
+                raise ControllerError(f"Failed to fetch {url}: {error}") from error
+        ensure_executable(staged_remote / "bin" / "expectations-ctl")
+        ensure_executable(
+            staged_remote / "skills" / SKILL_NAME / "scripts" / "initialize_expectations.py"
+        )
+        remote_meta: dict[str, str | None] = {
+            "git_commit": None,
+            "git_ref": source_meta.get("git_ref"),
+            "remote_url": None,
+        }
+        return staged_remote, remote_meta, source_meta.get("git_ref")
+
     if local_path is None or not local_path.is_dir():
         raise ControllerError(f"Configured source path does not exist: {local_path_raw}")
 
