@@ -90,7 +90,7 @@ As your codebase evolves, the skill actively helps keep expectations clean and p
 
 ### Short-Lived / Expiring Expectations
 
-Sometimes a rule is temporary — for example, a migration guardrail or a workaround tied to a sibling ticket that another developer is finishing. You can attach an optional concrete expiry date to any entry using a trailing `[expires: YYYY-MM-DD]` tag:
+Sometimes a rule is temporary — for example, a migration guardrail, a feature-flag workaround, or a rule tied to a sibling ticket another developer is finishing. You can attach an optional concrete expiry date to any entry using a trailing `[expires: YYYY-MM-DD]` tag:
 
 ```markdown
 ## Migrations
@@ -98,9 +98,81 @@ Sometimes a rule is temporary — for example, a migration guardrail or a workar
 - `v1-fallback`: Keep the v1 checkout fallback enabled until BILL-42 ships. [expires: 2026-06-15]
 ```
 
-- **Natural creation:** Ask your agent in plain language (for example, *"create an expectation that expires in a week"* or *"keep this workaround until June 15"*). The helper accepts `--expires YYYY-MM-DD` or relative durations via `--expires-in` (`3d`, `7d`, `1w`, `2w`, `1m`) and always stores the concrete `YYYY-MM-DD` date in `EXPECTATIONS.md`.
-- **100% backwards-compatible:** Plain expectations without an expiry tag continue to work identically.
-- **Surfaced, never auto-pruned:** `index`, `audit`, `list`, and `resolve` flag both **expired** rules (with how many days overdue they are) and **expiring-soon** rules (within 3 days by default, configurable with `--expiring-within-days`). Expired expectations are **never** automatically deleted or silently dropped — because another developer's sibling ticket may or may not have landed yet, the agent flags the date and asks whether you want to remove, extend, or ignore it.
+#### Creating Expiring Expectations
+
+- **Natural-language creation:** Ask your agent in plain language (for example, *"create an expectation that expires in a week"* or *"keep this workaround until June 15"*). The agent resolves the date and writes the concrete `[expires: YYYY-MM-DD]` tag into `EXPECTATIONS.md` — relative durations are never stored in the file.
+- **Script flags (`initialize_expectations.py`):**
+  - `--expires YYYY-MM-DD` — attach a concrete ISO calendar date (cannot be combined with `--expires-in`).
+  - `--expires-in <N><d|w|m>` — compute a concrete date from a relative duration in days (`3d`, `7d`), weeks (`1w`, `2w`), or calendar months (`1m`, clamped to the target month's length).
+  - `--today YYYY-MM-DD` — optional deterministic reference date for `--expires-in` calculations (defaults to local today).
+- **Backwards-compatible & resilient:** Plain entries without an expiry tag continue to work unchanged. Malformed tags (such as a non-ISO format or invalid calendar date) emit a non-fatal warning (`expiry_warning`) without crashing parsing.
+
+```sh
+# Concrete date or relative duration (both store [expires: YYYY-MM-DD])
+python3 skills/expectations/scripts/initialize_expectations.py apps/billing \
+  --category Migrations --subject v1-fallback \
+  --expectation "Keep the v1 checkout fallback enabled until BILL-42 ships." \
+  --expires 2026-06-15 --strict-scope
+
+python3 skills/expectations/scripts/initialize_expectations.py apps/billing \
+  --category Migrations --subject temp-flag \
+  --expectation "Do not remove the legacy_checkout feature flag." \
+  --expires-in 1w --today 2026-06-08 --strict-scope
+```
+
+#### Expiry Reporting & Inspection
+
+`index`, `audit`, `list`, and `resolve` evaluate expiry metadata and accept:
+
+- `--today YYYY-MM-DD` — optional deterministic reference date for evaluation.
+- `--expiring-within-days N` — non-negative threshold for flagging upcoming expirations as `expiring_soon` (default: `3`).
+
+Each entry reports:
+
+- `expiry_status`: `none` (no valid expiry tag), `valid` (beyond the threshold), `expiring_soon` (today through `N` days ahead), or `expired` (in the past).
+- `days_remaining`: non-negative integer for `valid` and `expiring_soon` entries (`0` when expiring today; `null` otherwise).
+- `days_overdue`: positive integer for `expired` entries (`null` otherwise).
+
+#### No-Auto-Prune Policy
+
+Expired expectations are **never** automatically deleted, pruned, hidden, or silently dropped. They remain active in `EXPECTATIONS.md` and in all script outputs until you explicitly act on them. Because a sibling ticket or rollout owned by another developer may not have landed yet, `SKILL.md` instructs the agent to surface expired or nearing-expiry rules conversationally (with days overdue or remaining) and ask whether you want to **remove**, **extend** (by updating with a new `--expires` or `--expires-in`), or **ignore** them.
+
+### Special Use Cases & Scope Overrides
+
+#### Per-Repo Scope Overrides (`.expectations.toml`)
+
+If your repository has app folders with common words that frequently appear in cross-cutting rules, add a `.expectations.toml` file at the repository root to extend the built-in `GENERIC_APP_NAMES` ignore list:
+
+```toml
+# <repo-root>/.expectations.toml
+[scoping]
+generic_app_names = ["portal", "platform", "accounts"]
+```
+
+`generic_app_names` is also accepted at the top level or under `[expectations]` (case-insensitive). Listed names suppress low-confidence name-only misplacement matches in `locate` and `audit`, while explicit path mentions (such as `apps/portal/...`) continue to match with high confidence.
+
+#### Confirmed Root Writes Under `--strict-scope`
+
+`--strict-scope` fails closed if a rule targeted at the repository root (or a container directory like `apps/`) matches a specific app or references multiple apps. When a rule is **intentionally repo-wide** despite mentioning an app name, pass `--scope-confirmed` (or its alias `--allow-root`) to confirm the scope and bypass the refusal:
+
+```sh
+python3 skills/expectations/scripts/initialize_expectations.py . \
+  --category Architecture --subject billing-events \
+  --expectation "Emit versioned events whenever any service publishes billing telemetry." \
+  --strict-scope --scope-confirmed
+```
+
+#### Safe Relocation (`--overwrite`, Collisions & Inheritance Impact)
+
+`relocate` validates the source and every destination file before writing anything:
+
+- **No silent overwrites:** If a subject already exists in the destination `EXPECTATIONS.md` with a *different* value, `relocate` refuses and fails closed unless you pass `--overwrite`. (Identical destination values are handled cleanly without `--overwrite`.)
+- **Collision & inheritance impact reporting:** Both Markdown and JSON outputs report any handled collisions (`collisions` / `## Collisions Handled`, including the previous value) and any `inheritance_impact` (`## Inheritance Impact`) listing other app scopes that will no longer inherit a rule moved down from the repository root or a container directory.
+
+```sh
+python3 skills/expectations/scripts/initialize_expectations.py relocate \
+  --from . --to apps/billing --subject orm-queries --overwrite
+```
 
 ### Managing Expectations
 
@@ -189,6 +261,8 @@ expectations-ctl update --force
 ```
 
 In `--editable` mode, symlink targets track your live checkout directly; `expectations-ctl update` validates the checkout and refreshes manifest metadata without touching your working tree.
+
+For remote (`curl | sh`) installs without `--ref`, `expectations-ctl update` fetches the release payload directly over HTTP from the recorded `raw_base_url`, so updates work even on machines without `git` installed or where Git is blocked by a proxy. For Git-backed installs, updates prefer a shallow `--depth 1` clone and fall back to HTTP if `git` is missing or cloning fails (passing `--ref` requires a Git-backed source).
 
 ## Manual Opt-In Global Discovery Instruction
 
