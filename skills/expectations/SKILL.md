@@ -66,20 +66,16 @@ When the user says to add, change, or override an expectation:
 4. Run `resolve` on the target directory to inspect inherited expectations from global base -> repo root -> target.
 5. Reuse the exact parent `kebab-case` subject when overriding an inherited rule, and avoid duplicating rules already inherited unchanged.
 6. Choose a concise Markdown category (`CSS`, `TypeScript`, `Django`, `Testing`, etc.), a concise `kebab-case` subject, and a mandatory single-line expectation without rationale, history, examples, warnings, or extra metadata (other than an optional trailing `[expires: YYYY-MM-DD]` tag for short-lived rules).
-7. Write the rule using `initialize_expectations.py` (with `--global` for global rules, `--strict-scope` on project/app writes to guard against root dumping, and `--expires YYYY-MM-DD` or `--expires-in <N><unit>` when the user wants a short-lived expectation).
+7. Write the rule using `initialize_expectations.py` (with `--global` for global rules and `--strict-scope` on project/app writes to guard against root dumping; for short-lived rules, compute the concrete ISO date yourself and include the trailing `[expires: YYYY-MM-DD]` tag directly in the expectation text).
 8. Show the exact bullet added, replaced, moved, or removed, along with its file path and governed scope.
 
 ## Short-Lived / Expiring Expectations
 
 Expectations can optionally carry a concrete trailing expiry date tag: `[expires: YYYY-MM-DD]` (for example, temporary migration guardrails, feature-flag workarounds, or rules tied to a sibling ticket).
 
-1. **Natural creation (always store a concrete date):**
-   - When the user asks naturally for a temporary or expiring rule (for example, *"Create an expectation that expires in a week"* or *"Add a temporary rule for 3 days"*), compute the concrete ISO date and write it explicitly using `--expires-in` (`3d`, `7d`, `1w`, `2w`, `1m`) or `--expires YYYY-MM-DD`:
-   ```bash
-   python3 <skill-directory>/scripts/initialize_expectations.py <target-directory> --category <category> --subject <subject> --expectation "<expectation>" --expires-in 1w --strict-scope
-   python3 <skill-directory>/scripts/initialize_expectations.py <target-directory> --category <category> --subject <subject> --expectation "<expectation>" --expires 2026-06-15 --strict-scope
-   ```
-   - Never store a relative duration like `1w` in `EXPECTATIONS.md`; the script always resolves and writes the concrete `[expires: YYYY-MM-DD]` date.
+1. **Natural-language creation (always store a concrete date):**
+   - When the user asks naturally for a temporary or expiring rule (for example, *"Create an expectation that expires in a week"* or *"Add a temporary rule for 3 days"*), compute the concrete ISO calendar date (`YYYY-MM-DD`) and write the trailing `[expires: YYYY-MM-DD]` tag directly in the `EXPECTATIONS.md` entry (for example, `- \`v1-fallback\`: Keep the v1 checkout fallback enabled until BILL-42 ships. [expires: 2026-06-15]`).
+   - Never store a relative duration like `1w` or `next Friday` in `EXPECTATIONS.md`; always resolve it to a concrete `[expires: YYYY-MM-DD]` date.
    - Plain expectations without an expiry tag continue to work unchanged.
 
 2. **Conversational review when expired or nearing expiry:**
@@ -90,7 +86,7 @@ Expectations can optionally carry a concrete trailing expiry date tag: `[expires
 
 3. **NEVER auto-prune or silently drop expired expectations (HARD REQUIREMENT):**
    - **Never automatically delete, prune, skip, or silently ignore an expired expectation.** Expired rules stay active and visible in `EXPECTATIONS.md` and in all script outputs until the human explicitly decides what to do.
-   - **Why:** The developer may not know whether a referenced sibling ticket, rollout, or migration was actually finished by another developer. The AI flags the expiry date and asks; the human decides whether to **remove**, **extend** (update with a new `--expires` / `--expires-in`), or **ignore** it.
+   - **Why:** The developer may not know whether a referenced sibling ticket, rollout, or migration was actually finished by another developer. The AI flags the expiry date and asks; the human decides whether to **remove**, **extend** (update the `[expires: YYYY-MM-DD]` date in the entry), or **ignore** it.
 
 ## Active Maintenance & Scoping Pass
 
@@ -137,11 +133,11 @@ python3 <skill-directory>/scripts/initialize_expectations.py locate <target-path
 # 3. Resolve effective merged rules (global -> repo root -> target) with provenance & expiry status
 python3 <skill-directory>/scripts/initialize_expectations.py resolve <file-or-dir> [--format json] [--expiring-within-days 3]
 
-# 4a. Add or update a per-app / per-project rule (use --strict-scope to refuse root dumping; optional --expires / --expires-in)
-python3 <skill-directory>/scripts/initialize_expectations.py <target-directory> --category <category> --subject <subject> --expectation "<expectation>" [--expires YYYY-MM-DD | --expires-in 1w] --strict-scope
+# 4a. Add or update a per-app / per-project rule (use --strict-scope to refuse root dumping)
+python3 <skill-directory>/scripts/initialize_expectations.py <target-directory> --category <category> --subject <subject> --expectation "<expectation>" --strict-scope
 
 # 4b. Add or update a global cross-project rule (~/.expectations/EXPECTATIONS.md)
-python3 <skill-directory>/scripts/initialize_expectations.py --global --category <category> --subject <subject> --expectation "<expectation>" [--expires YYYY-MM-DD | --expires-in 1w]
+python3 <skill-directory>/scripts/initialize_expectations.py --global --category <category> --subject <subject> --expectation "<expectation>"
 
 # 5. Audit for misplaced, mixed-app, redundant, empty, or expired/expiring expectations
 python3 <skill-directory>/scripts/initialize_expectations.py audit [repo-root] [--format json] [--expiring-within-days 3]

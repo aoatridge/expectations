@@ -4,13 +4,12 @@
 from __future__ import annotations
 
 import argparse
-import calendar
 import json
 import os
 import re
 import sys
 import tempfile
-from datetime import date, timedelta
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +23,6 @@ EXPECTATIONS_FILENAME = "EXPECTATIONS.md"
 SUBJECT_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 ISO_DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 EXPIRY_TAG_RE = re.compile(r"\s*\[expires\s*:\s*([^\]]*)\]\s*$", re.IGNORECASE)
-RELATIVE_DURATION_RE = re.compile(r"^(\d+)([dwm])$", re.IGNORECASE)
 DEFAULT_EXPIRING_WITHIN_DAYS = 3
 SUBCOMMANDS = frozenset(
     {"index", "locate", "audit", "relocate", "resolve", "validate", "remove", "list"}
@@ -328,7 +326,7 @@ def validate_category(category: str) -> str:
     return category
 
 
-def parse_iso_date(raw: str, flag_name: str = "--expires") -> date:
+def parse_iso_date(raw: str, flag_name: str = "--today") -> date:
     """Strictly parse a YYYY-MM-DD calendar date or raise a clear ValueError."""
     cleaned = raw.strip()
     if not ISO_DATE_PATTERN.fullmatch(cleaned):
@@ -343,34 +341,6 @@ def parse_iso_date(raw: str, flag_name: str = "--expires") -> date:
         ) from error
 
 
-def parse_relative_duration(spec: str, base_date: date) -> date:
-    """Parse a relative duration like 3d, 7d, 1w, 2w, 1m relative to base_date."""
-    cleaned = spec.strip()
-    match = RELATIVE_DURATION_RE.fullmatch(cleaned)
-    if not match:
-        raise ValueError(
-            f"Invalid --expires-in duration '{spec}': expected <N><unit> with unit in d, w, m "
-            "(for example: 3d, 7d, 1w, 2w, 1m)."
-        )
-    amount = int(match.group(1))
-    unit = match.group(2).lower()
-    if amount <= 0:
-        raise ValueError(
-            f"Invalid --expires-in duration '{spec}': duration must be a positive integer."
-        )
-    if unit == "d":
-        return base_date + timedelta(days=amount)
-    if unit == "w":
-        return base_date + timedelta(weeks=amount)
-    # unit == "m": calendar months, clamping day to target month length
-    total_months = (base_date.year * 12 + (base_date.month - 1)) + amount
-    target_year, target_month_zero = divmod(total_months, 12)
-    target_month = target_month_zero + 1
-    last_day = calendar.monthrange(target_year, target_month)[1]
-    target_day = min(base_date.day, last_day)
-    return date(target_year, target_month, target_day)
-
-
 def resolve_today(today: str | date | None = None) -> date:
     """Return deterministic override date or local today()."""
     if today is None:
@@ -378,27 +348,6 @@ def resolve_today(today: str | date | None = None) -> date:
     if isinstance(today, date):
         return today
     return parse_iso_date(today, "--today")
-
-
-def resolve_expiry_date(
-    expires: str | date | None = None,
-    expires_in: str | None = None,
-    today: str | date | None = None,
-) -> date | None:
-    """Resolve --expires or --expires-in (never both) into a concrete date."""
-    if expires is not None and expires_in is not None:
-        raise ValueError("Cannot use --expires and --expires-in together; specify only one.")
-    if today is not None:
-        base_date = resolve_today(today)
-    else:
-        base_date = None
-    if expires is not None:
-        if isinstance(expires, date):
-            return expires
-        return parse_iso_date(expires, "--expires")
-    if expires_in is not None:
-        return parse_relative_duration(expires_in, base_date or date.today())
-    return None
 
 
 def extract_expiry(value: str) -> tuple[str, date | None, str | None]:
@@ -484,17 +433,6 @@ def evaluate_expiry(
     }
 
 
-def apply_expiry_tag(value: str, expires_date: date | None) -> str:
-    """Attach a canonical trailing `[expires: YYYY-MM-DD]` tag when expires_date is set."""
-    cleaned = value.strip()
-    if expires_date is None:
-        return cleaned
-    base_text = EXPIRY_TAG_RE.sub("", cleaned).strip()
-    if not base_text:
-        raise ValueError("Expectation text cannot be empty when setting an expiry date")
-    return f"{base_text} [expires: {expires_date.isoformat()}]"
-
-
 def parse_expectations(content: str) -> dict[str, tuple[str, str]]:
     """Return active expectations and fail closed on malformed syntax or duplicates."""
     if content.startswith("\ufeff"):
@@ -568,22 +506,17 @@ def update_expectation(
     subject: str,
     value: str,
     category: str | None = None,
-    expires: str | date | None = None,
-    expires_in: str | None = None,
-    today: str | date | None = None,
 ) -> str:
     """Add, replace, or move one subject, then render a clean canonical file."""
     if not SUBJECT_PATTERN.fullmatch(subject):
         raise ValueError(f"Invalid expectation subject: {subject}")
     if not value.strip() or "\n" in value or "\r" in value:
         raise ValueError("Expectation must be a non-empty single line")
-    resolved_expiry = resolve_expiry_date(expires=expires, expires_in=expires_in, today=today)
-    final_value = apply_expiry_tag(value, resolved_expiry)
     expectations = parse_expectations(content)
     existing_category = expectations.get(subject, ("General", ""))[0]
     expectations[subject] = (
         validate_category(category) if category is not None else existing_category,
-        final_value,
+        value.strip(),
     )
     return render_expectations(expectations)
 
@@ -939,18 +872,12 @@ def initialize(
     strict_scope: bool = False,
     scope_confirmed: bool = False,
     allow_root: bool = False,
-    expires: str | date | None = None,
-    expires_in: str | None = None,
-    today: str | date | None = None,
 ) -> Path:
     """Validate first, then atomically create or surgically update EXPECTATIONS.md."""
     if (subject is None) != (expectation is None):
         raise ValueError("--subject and --expectation must be provided together")
     if category is not None and subject is None:
         raise ValueError("--category requires --subject and --expectation")
-    if (expires is not None or expires_in is not None) and subject is None:
-        raise ValueError("--expires and --expires-in require --subject and --expectation")
-    resolved_expiry = resolve_expiry_date(expires=expires, expires_in=expires_in, today=today)
 
     if is_global:
         expectations_file = get_global_expectations_path(global_file)
@@ -962,7 +889,6 @@ def initialize(
                 subject,
                 expectation,
                 category,
-                expires=resolved_expiry,
             )
         atomic_write_text(expectations_file, content)
         return expectations_file
@@ -1012,7 +938,6 @@ def initialize(
             subject,
             expectation,
             category,
-            expires=resolved_expiry,
         )
     atomic_write_text(expectations_file, content)
     return expectations_file
@@ -2229,18 +2154,6 @@ def build_default_parser() -> argparse.ArgumentParser:
     parser.add_argument("--expectation")
     parser.add_argument("--category")
     parser.add_argument(
-        "--expires",
-        help="Optional concrete expiry date in YYYY-MM-DD format (cannot be combined with --expires-in).",
-    )
-    parser.add_argument(
-        "--expires-in",
-        help="Optional relative expiry duration like 3d, 7d, 1w, 2w, 1m; stored as a concrete YYYY-MM-DD date.",
-    )
-    parser.add_argument(
-        "--today",
-        help="Optional deterministic reference date (YYYY-MM-DD) for relative --expires-in calculations.",
-    )
-    parser.add_argument(
         "--global",
         dest="is_global",
         action="store_true",
@@ -2720,9 +2633,6 @@ def run(arguments: list[str] | None = None) -> int:
             strict_scope=args.strict_scope,
             scope_confirmed=args.scope_confirmed,
             allow_root=args.allow_root,
-            expires=args.expires,
-            expires_in=args.expires_in,
-            today=args.today,
         )
     except (OSError, ValueError) as error:
         print(f"Error: {error}", file=sys.stderr)

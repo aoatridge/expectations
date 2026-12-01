@@ -100,25 +100,8 @@ Sometimes a rule is temporary — for example, a migration guardrail, a feature-
 
 #### Creating Expiring Expectations
 
-- **Natural-language creation:** Ask your agent in plain language (for example, *"create an expectation that expires in a week"* or *"keep this workaround until June 15"*). The agent resolves the date and writes the concrete `[expires: YYYY-MM-DD]` tag into `EXPECTATIONS.md` — relative durations are never stored in the file.
-- **Script flags (`initialize_expectations.py`):**
-  - `--expires YYYY-MM-DD` — attach a concrete ISO calendar date (cannot be combined with `--expires-in`).
-  - `--expires-in <N><d|w|m>` — compute a concrete date from a relative duration in days (`3d`, `7d`), weeks (`1w`, `2w`), or calendar months (`1m`, clamped to the target month's length).
-  - `--today YYYY-MM-DD` — optional deterministic reference date for `--expires-in` calculations (defaults to local today).
+- **Natural-language creation:** Ask your agent in plain language (for example, *"create an expectation that expires in a week"* or *"keep this workaround until June 15"*). The AI computes the concrete ISO calendar date and writes the trailing `[expires: YYYY-MM-DD]` tag directly into the `EXPECTATIONS.md` entry — relative durations are never stored in the file.
 - **Backwards-compatible & resilient:** Plain entries without an expiry tag continue to work unchanged. Malformed tags (such as a non-ISO format or invalid calendar date) emit a non-fatal warning (`expiry_warning`) without crashing parsing.
-
-```sh
-# Concrete date or relative duration (both store [expires: YYYY-MM-DD])
-python3 skills/expectations/scripts/initialize_expectations.py apps/billing \
-  --category Migrations --subject v1-fallback \
-  --expectation "Keep the v1 checkout fallback enabled until BILL-42 ships." \
-  --expires 2026-06-15 --strict-scope
-
-python3 skills/expectations/scripts/initialize_expectations.py apps/billing \
-  --category Migrations --subject temp-flag \
-  --expectation "Do not remove the legacy_checkout feature flag." \
-  --expires-in 1w --today 2026-06-08 --strict-scope
-```
 
 #### Expiry Reporting & Inspection
 
@@ -135,7 +118,7 @@ Each entry reports:
 
 #### No-Auto-Prune Policy
 
-Expired expectations are **never** automatically deleted, pruned, hidden, or silently dropped. They remain active in `EXPECTATIONS.md` and in all script outputs until you explicitly act on them. Because a sibling ticket or rollout owned by another developer may not have landed yet, `SKILL.md` instructs the agent to surface expired or nearing-expiry rules conversationally (with days overdue or remaining) and ask whether you want to **remove**, **extend** (by updating with a new `--expires` or `--expires-in`), or **ignore** them.
+Expired expectations are **never** automatically deleted, pruned, hidden, or silently dropped. They remain active in `EXPECTATIONS.md` and in all script outputs until you explicitly act on them. Because a sibling ticket or rollout owned by another developer may not have landed yet, `SKILL.md` instructs the agent to surface expired or nearing-expiry rules conversationally (with days overdue or remaining) and ask whether you want to **remove**, **extend** (by updating the `[expires: YYYY-MM-DD]` date), or **ignore** them.
 
 ### Special Use Cases & Scope Overrides
 

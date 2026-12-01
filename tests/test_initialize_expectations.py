@@ -1240,96 +1240,42 @@ class InitializeExpectationsTests(unittest.TestCase):
 
     # --- Short-lived / expiring expectations ---
 
-    def test_expiry_creation_explicit_and_relative_durations_with_today(self):
+    def test_expiry_tag_preserved_and_cli_creation_flags_removed(self):
         repo = self.make_repository()
         global_file = self.make_non_git_workspace() / "global_expectations.md"
 
-        # Explicit --expires YYYY-MM-DD
-        res_explicit = self.run_cli(
+        # Writing an entry with a concrete [expires: YYYY-MM-DD] tag in the text works cleanly
+        res = self.run_cli(
             str(repo),
             "--global-file", str(global_file),
             "--category", "Migrations",
             "--subject", "v1-fallback",
-            "--expectation", "Keep v1 fallback enabled for BILL-42.",
-            "--expires", "2026-06-15",
+            "--expectation", "Keep v1 fallback enabled for BILL-42. [expires: 2026-06-15]",
         )
-        self.assertEqual(res_explicit.returncode, 0, res_explicit.stderr)
-
-        # Relative --expires-in 1w with deterministic --today
-        res_week = self.run_cli(
-            str(repo),
-            "--global-file", str(global_file),
-            "--category", "Migrations",
-            "--subject", "temp-flag",
-            "--expectation", "Do not remove checkout_v2 flag yet.",
-            "--expires-in", "1w",
-            "--today", "2026-06-01",
-        )
-        self.assertEqual(res_week.returncode, 0, res_week.stderr)
-
-        # Relative --expires-in 7d and 1m (including month-end clamping)
-        res_days = self.run_cli(
-            str(repo),
-            "--global-file", str(global_file),
-            "--category", "Migrations",
-            "--subject", "seven-day-rule",
-            "--expectation", "Keep debug logging on.",
-            "--expires-in", "7d",
-            "--today", "2026-06-01",
-        )
-        self.assertEqual(res_days.returncode, 0, res_days.stderr)
-
-        res_month = self.run_cli(
-            str(repo),
-            "--global-file", str(global_file),
-            "--category", "Migrations",
-            "--subject", "one-month-rule",
-            "--expectation", "Keep legacy webhook endpoint.",
-            "--expires-in", "1m",
-            "--today", "2026-01-31",
-        )
-        self.assertEqual(res_month.returncode, 0, res_month.stderr)
-
+        self.assertEqual(res.returncode, 0, res.stderr)
         content = (repo / "EXPECTATIONS.md").read_text(encoding="utf-8")
         self.assertIn(
             "- `v1-fallback`: Keep v1 fallback enabled for BILL-42. [expires: 2026-06-15]",
             content,
         )
-        self.assertIn(
-            "- `temp-flag`: Do not remove checkout_v2 flag yet. [expires: 2026-06-08]",
-            content,
-        )
-        self.assertIn(
-            "- `seven-day-rule`: Keep debug logging on. [expires: 2026-06-08]",
-            content,
-        )
-        self.assertIn(
-            "- `one-month-rule`: Keep legacy webhook endpoint. [expires: 2026-02-28]",
-            content,
-        )
-        # Never store relative duration strings
-        self.assertNotIn("[expires: 1w]", content)
-        self.assertNotIn("[expires: 7d]", content)
-        self.assertNotIn("[expires: 1m]", content)
 
-        # Updating an existing expiring entry replaces its expiry cleanly without duplicating tags
-        res_extend = self.run_cli(
-            str(repo),
-            "--global-file", str(global_file),
-            "--category", "Migrations",
-            "--subject", "temp-flag",
-            "--expectation", "Do not remove checkout_v2 flag yet. [expires: 2026-06-08]",
-            "--expires-in", "2w",
-            "--today", "2026-06-08",
-        )
-        self.assertEqual(res_extend.returncode, 0, res_extend.stderr)
-        updated_content = (repo / "EXPECTATIONS.md").read_text(encoding="utf-8")
-        self.assertIn(
-            "- `temp-flag`: Do not remove checkout_v2 flag yet. [expires: 2026-06-22]",
-            updated_content,
-        )
-        self.assertEqual(updated_content.count("temp-flag"), 1)
-        self.assertNotIn("[expires: 2026-06-08] [expires:", updated_content)
+        # CLI creation flags for expiry are not exposed on initialize
+        removed_flag_cases = [
+            ("--expires", ["--expires", "2026-06-15"]),
+            ("--expires-in", ["--expires-in", "1w"]),
+            ("initialize --today", ["--today", "2026-06-01"]),
+        ]
+        for label, extra_args in removed_flag_cases:
+            with self.subTest(flag=label):
+                proc = self.run_cli(
+                    str(repo),
+                    "--global-file", str(global_file),
+                    "--subject", "temp-rule",
+                    "--expectation", "Keep temporary guardrail.",
+                    *extra_args,
+                )
+                self.assertNotEqual(proc.returncode, 0, f"Expected {label} to be rejected")
+                self.assertIn("unrecognized arguments", proc.stderr)
 
     def test_expiry_backwards_compatibility_and_malformed_tag_graceful_handling(self):
         repo = self.make_repository()
@@ -1544,64 +1490,30 @@ class InitializeExpectationsTests(unittest.TestCase):
                 if cmd[0] in ("index", "audit", "list", "resolve"):
                     self.assertIn("old-ticket-guard", proc.stdout)
 
-    def test_expiry_invalid_inputs_rejected(self):
+    def test_expiry_inspection_invalid_inputs_rejected(self):
         repo = self.make_repository()
         global_file = self.make_non_git_workspace() / "global_expectations.md"
 
         invalid_cases = [
             (
-                "invalid calendar date",
+                "invalid --today calendar date on audit",
                 [
-                    str(repo), "--global-file", str(global_file),
-                    "--subject", "rule-a", "--expectation", "Keep rule.",
-                    "--expires", "2026-02-30",
+                    "audit", str(repo), "--global-file", str(global_file),
+                    "--today", "2026-02-30",
                 ],
             ),
             (
-                "non-iso date",
+                "non-iso --today on resolve",
                 [
-                    str(repo), "--global-file", str(global_file),
-                    "--subject", "rule-a", "--expectation", "Keep rule.",
-                    "--expires", "next-week",
+                    "resolve", str(repo), "--global-file", str(global_file),
+                    "--today", "next-week",
                 ],
             ),
             (
-                "invalid relative duration unit",
+                "invalid --today on index",
                 [
-                    str(repo), "--global-file", str(global_file),
-                    "--subject", "rule-a", "--expectation", "Keep rule.",
-                    "--expires-in", "1y",
-                ],
-            ),
-            (
-                "zero relative duration",
-                [
-                    str(repo), "--global-file", str(global_file),
-                    "--subject", "rule-a", "--expectation", "Keep rule.",
-                    "--expires-in", "0d",
-                ],
-            ),
-            (
-                "both --expires and --expires-in",
-                [
-                    str(repo), "--global-file", str(global_file),
-                    "--subject", "rule-a", "--expectation", "Keep rule.",
-                    "--expires", "2026-06-15", "--expires-in", "1w",
-                ],
-            ),
-            (
-                "invalid --today",
-                [
-                    str(repo), "--global-file", str(global_file),
-                    "--subject", "rule-a", "--expectation", "Keep rule.",
-                    "--expires-in", "1w", "--today", "2026-99-99",
-                ],
-            ),
-            (
-                "--expires without --subject",
-                [
-                    str(repo), "--global-file", str(global_file),
-                    "--expires", "2026-06-15",
+                    "index", str(repo), "--global-file", str(global_file),
+                    "--today", "2026-99-99",
                 ],
             ),
             (
@@ -1623,9 +1535,10 @@ class InitializeExpectationsTests(unittest.TestCase):
         lowered = skill_text.lower()
 
         self.assertIn("[expires: YYYY-MM-DD]", skill_text)
-        self.assertIn("--expires-in", skill_text)
-        self.assertIn("--expires", skill_text)
+        self.assertNotIn("--expires-in", skill_text)
+        self.assertNotIn("--expires", skill_text)
         self.assertIn("short-lived", lowered)
+        self.assertIn("natural-language creation", lowered)
         # Conversational review guidance
         self.assertIn("want to remove it", lowered)
         # Explicit no-auto-prune rule and sibling-ticket rationale
