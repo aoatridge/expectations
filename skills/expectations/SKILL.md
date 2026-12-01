@@ -1,9 +1,9 @@
 ---
-name: initialize-expectations
+name: expectations
 description: Use when the user says to add something to expectations, record an expectation, initialize folder expectations, change or remove a scoped expectation, resolve or list expectations, validate expectation syntax or precedence, or request the expectations system prompt.
 ---
 
-# Initialize Expectations
+# Expectations
 
 Create and maintain mandatory, folder-scoped `EXPECTATIONS.md` files. Expectations accumulate from repository root to the target directory; the closest value for the same subject wins. Keep large files readable by grouping rules under Markdown `##` categories.
 

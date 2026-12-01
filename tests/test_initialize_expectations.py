@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 
-SKILL_DIR = Path(__file__).parents[1] / "skills" / "initialize-expectations"
+SKILL_DIR = Path(__file__).parents[1] / "skills" / "expectations"
 SCRIPT_PATH = SKILL_DIR / "scripts" / "initialize_expectations.py"
 EXPECTED_FILE_HEADER = """# Expectations
 

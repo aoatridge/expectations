@@ -9,7 +9,7 @@ Zero third-party dependencies — built with Python 3 stdlib and a thin POSIX `i
 ### Install
 
 ```sh
-curl -sSL https://raw.githubusercontent.com/aoatridge/expectations/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/aoatridge/expectations/main/install.sh | sh
 ```
 
 Running the installer launches a short interactive setup in your terminal (it automatically attaches to `/dev/tty` even when piped through `curl | sh`):
@@ -19,13 +19,13 @@ Running the installer launches a short interactive setup in your terminal (it au
 3. **Pick install mode:** Choose `symlink` (default, easy updates from the canonical store) or `copy`.
 4. **Confirm:** Review the summary and confirm before any files are written.
 
-The installer places a canonical copy and `manifest.json` in `~/.local/share/expectations` (or `$XDG_DATA_HOME/expectations`), installs a CLI shim at `~/.local/bin/expectations-ctl`, and links or copies `initialize-expectations` into every folder you selected.
+The installer places a canonical copy and `manifest.json` in `~/.local/share/expectations` (or `$XDG_DATA_HOME/expectations`), installs a CLI shim at `~/.local/bin/expectations-ctl`, and links or copies `expectations` into every folder you selected.
 
 For automated or non-interactive runs (such as CI), pass `--yes` to accept detected defaults without prompting, or `--dry-run` to preview without changing any files:
 
 ```sh
-curl -sSL https://raw.githubusercontent.com/aoatridge/expectations/main/install.sh | sh -s -- --yes
-curl -sSL https://raw.githubusercontent.com/aoatridge/expectations/main/install.sh | sh -s -- --yes --dry-run
+curl -fsSL https://raw.githubusercontent.com/aoatridge/expectations/main/install.sh | sh -s -- --yes
+curl -fsSL https://raw.githubusercontent.com/aoatridge/expectations/main/install.sh | sh -s -- --yes --dry-run
 ```
 
 ### Zero-Residue Uninstall
@@ -62,7 +62,7 @@ Expectations accumulate from the repository root down to the target file's direc
 
 You do not need any manual CLI commands to edit `EXPECTATIONS.md`:
 
-- **Through your AI agent:** Ask your agent in plain language (for example, *"add an expectation for this folder that..."*, *"what are my expectations for this folder?"*, or *"remove the `orm-queries` expectation here"*). The installed `initialize-expectations` skill handles creating, updating, resolving, and validating rules.
+- **Through your AI agent:** Ask your agent in plain language (for example, *"add an expectation for this folder that..."*, *"what are my expectations for this folder?"*, or *"remove the `orm-queries` expectation here"*). The installed `expectations` skill handles creating, updating, resolving, and validating rules.
 - **Directly in your editor:** `EXPECTATIONS.md` files are plain Markdown files — you can read and edit them directly at any time.
 
 ### Multi-App Repository Example (e.g., Django)

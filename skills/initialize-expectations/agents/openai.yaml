@@ -1,4 +1,0 @@
-interface:
-  display_name: "Initialize Expectations"
-  short_description: "Create mandatory folder-scoped expectations"
-  default_prompt: "Use $initialize-expectations to initialize expectations in the current folder."

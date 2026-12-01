@@ -20,16 +20,16 @@ from typing import Any
 
 
 PACKAGE_NAME = "expectations"
-SKILL_NAME = "initialize-expectations"
+SKILL_NAME = "expectations"
 MANIFEST_SCHEMA_VERSION = 1
 IGNORED_NAMES = {".DS_Store", "__pycache__"}
 IGNORED_SUFFIXES = (".pyc", ".pyo")
 REMOTE_PAYLOAD_FILES = (
     "VERSION",
     "bin/expectations-ctl",
-    "skills/initialize-expectations/SKILL.md",
-    "skills/initialize-expectations/agents/openai.yaml",
-    "skills/initialize-expectations/scripts/initialize_expectations.py",
+    "skills/expectations/SKILL.md",
+    "skills/expectations/agents/openai.yaml",
+    "skills/expectations/scripts/initialize_expectations.py",
 )
 
 KNOWN_HARNESSES: tuple[tuple[str, str, str, str], ...] = (
@@ -338,7 +338,7 @@ def run_interactive_install_prompts(
     """Guide the user interactively through choosing tools, folders, and install mode."""
     home = get_home_dir()
     print(f"Installing {PACKAGE_NAME} {version}")
-    print("Choose which tools and folders to install the initialize-expectations skill into.")
+    print(f"Choose which tools and folders to install the {SKILL_NAME} skill into.")
     print("Press Enter to accept defaults, or type custom path(s) (comma-separated or one by one).\n")
 
     targets: list[tuple[str, Path]] = []

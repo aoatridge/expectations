@@ -1,0 +1,4 @@
+interface:
+  display_name: "Expectations"
+  short_description: "Create and manage mandatory folder-scoped expectations"
+  default_prompt: "Use $expectations to initialize expectations in the current folder."

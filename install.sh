@@ -19,7 +19,7 @@ if [ "$IS_PIPED_SHELL" -eq 0 ] && [ -z "${EXPECTATIONS_RAW_BASE_URL:-}" ] && [ -
     SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
     if [ -f "$SCRIPT_DIR/bin/expectations-ctl" ] \
         && [ -f "$SCRIPT_DIR/VERSION" ] \
-        && [ -f "$SCRIPT_DIR/skills/initialize-expectations/SKILL.md" ]; then
+        && [ -f "$SCRIPT_DIR/skills/expectations/SKILL.md" ]; then
         exec python3 "$SCRIPT_DIR/bin/expectations-ctl" install "$@"
     fi
 fi
@@ -49,8 +49,8 @@ trap cleanup EXIT INT TERM HUP
 
 mkdir -p \
     "$TMP_DIR/bin" \
-    "$TMP_DIR/skills/initialize-expectations/agents" \
-    "$TMP_DIR/skills/initialize-expectations/scripts"
+    "$TMP_DIR/skills/expectations/agents" \
+    "$TMP_DIR/skills/expectations/scripts"
 
 fetch_file() {
     rel_path="$1"
@@ -63,13 +63,13 @@ fetch_file() {
 
 fetch_file "VERSION"
 fetch_file "bin/expectations-ctl"
-fetch_file "skills/initialize-expectations/SKILL.md"
-fetch_file "skills/initialize-expectations/agents/openai.yaml"
-fetch_file "skills/initialize-expectations/scripts/initialize_expectations.py"
+fetch_file "skills/expectations/SKILL.md"
+fetch_file "skills/expectations/agents/openai.yaml"
+fetch_file "skills/expectations/scripts/initialize_expectations.py"
 
 chmod +x \
     "$TMP_DIR/bin/expectations-ctl" \
-    "$TMP_DIR/skills/initialize-expectations/scripts/initialize_expectations.py"
+    "$TMP_DIR/skills/expectations/scripts/initialize_expectations.py"
 
 # When piped through `curl ... | sh`, stdin is the script stream rather than the keyboard.
 # Attach interactive prompts to /dev/tty when a controlling terminal is available.

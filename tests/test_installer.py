@@ -199,8 +199,8 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(install.returncode, 0, install.stderr)
         self.assertIn("Install summary:", install.stdout)
 
-        claude_target = home / ".claude" / "skills" / "initialize-expectations"
-        codex_target = home / ".codex" / "skills" / "initialize-expectations"
+        claude_target = home / ".claude" / "skills" / "expectations"
+        codex_target = home / ".codex" / "skills" / "expectations"
         self.assertTrue(claude_target.is_symlink())
         self.assertTrue(codex_target.is_symlink())
         self.assertFalse((home / ".cursor").exists())
@@ -242,9 +242,9 @@ class InstallerTests(unittest.TestCase):
         install = self.run_ctl(["install"], env, input_text=answers)
         self.assertEqual(install.returncode, 0, install.stderr)
 
-        claude_skill = home / ".claude" / "skills" / "initialize-expectations"
-        codex_work = home / ".codex" / "skills" / "initialize-expectations"
-        codex_personal = home / ".codex-personal" / "skills" / "initialize-expectations"
+        claude_skill = home / ".claude" / "skills" / "expectations"
+        codex_work = home / ".codex" / "skills" / "expectations"
+        codex_personal = home / ".codex-personal" / "skills" / "expectations"
 
         for target in (claude_skill, codex_work, codex_personal):
             self.assertTrue(target.is_symlink(), f"Missing symlink at {target}")
@@ -309,11 +309,11 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(install.returncode, 0, install.stderr)
 
         expected_targets = [
-            custom_claude / "skills" / "initialize-expectations",
-            home / ".codex-work" / "skills" / "initialize-expectations",
-            home / ".codex-personal" / "skills" / "initialize-expectations",
-            custom_cursor_skills / "initialize-expectations",
-            custom_agent / "skills" / "initialize-expectations",
+            custom_claude / "skills" / "expectations",
+            home / ".codex-work" / "skills" / "expectations",
+            home / ".codex-personal" / "skills" / "expectations",
+            custom_cursor_skills / "expectations",
+            custom_agent / "skills" / "expectations",
         ]
         for target in expected_targets:
             self.assertTrue(target.is_dir(), f"Missing copied dir {target}")
@@ -351,8 +351,8 @@ class InstallerTests(unittest.TestCase):
         install = self.run_ctl(["install", "--yes"], env)
         self.assertEqual(install.returncode, 0, install.stderr)
 
-        claude_target = home / ".claude" / "skills" / "initialize-expectations"
-        codex_target = home / ".codex" / "skills" / "initialize-expectations"
+        claude_target = home / ".claude" / "skills" / "expectations"
+        codex_target = home / ".codex" / "skills" / "expectations"
         self.assertTrue(claude_target.is_symlink())
         self.assertTrue(codex_target.is_symlink())
         self.assertFalse((home / ".cursor").exists())
@@ -430,7 +430,7 @@ class InstallerTests(unittest.TestCase):
         install = self.run_ctl(["install", "--yes", "--mode", "copy"], env)
         self.assertEqual(install.returncode, 0, install.stderr)
 
-        target = home / ".claude" / "skills" / "initialize-expectations"
+        target = home / ".claude" / "skills" / "expectations"
         self.assertTrue(target.is_dir())
         self.assertFalse(target.is_symlink())
 
@@ -463,7 +463,7 @@ class InstallerTests(unittest.TestCase):
         install = self.run_ctl(["install", "--yes"], env)
         self.assertEqual(install.returncode, 0, install.stderr)
 
-        target = home / ".claude" / "skills" / "initialize-expectations"
+        target = home / ".claude" / "skills" / "expectations"
         target.unlink()
         os.symlink(str(decoy), str(target))
 
@@ -501,13 +501,13 @@ class InstallerTests(unittest.TestCase):
         )
         self.assertEqual(install.returncode, 0, install.stderr)
 
-        expected_skill = str(REPO_ROOT / "skills" / "initialize-expectations")
+        expected_skill = str(REPO_ROOT / "skills" / "expectations")
         for sub in (".claude", ".codex", ".cursor"):
-            link = home / sub / "skills" / "initialize-expectations"
+            link = home / sub / "skills" / "expectations"
             self.assertTrue(link.is_symlink())
             self.assertEqual(os.readlink(link), expected_skill)
 
-        custom_link = custom_skills / "initialize-expectations"
+        custom_link = custom_skills / "expectations"
         self.assertTrue(custom_link.is_symlink())
         self.assertEqual(os.readlink(custom_link), expected_skill)
 
@@ -532,7 +532,7 @@ class InstallerTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertTrue((home / ".cursor" / "skills" / "initialize-expectations" / "SKILL.md").is_file())
+        self.assertTrue((home / ".cursor" / "skills" / "expectations" / "SKILL.md").is_file())
 
         uninstall = self.run_ctl(["uninstall"], env)
         self.assertEqual(uninstall.returncode, 0, uninstall.stderr)
@@ -551,7 +551,7 @@ class InstallerTests(unittest.TestCase):
         other_skill.mkdir()
         (other_skill / "SKILL.md").write_text("# other\n", encoding="utf-8")
 
-        unmanaged = home / ".codex" / "skills" / "initialize-expectations"
+        unmanaged = home / ".codex" / "skills" / "expectations"
         unmanaged.mkdir(parents=True)
         (unmanaged / "notes.txt").write_text("mine\n", encoding="utf-8")
 
@@ -575,7 +575,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.run_ctl(["uninstall"], env).returncode, 0)
         self.assertTrue(other_tool.is_file())
         self.assertTrue((other_skill / "SKILL.md").is_file())
-        self.assertFalse((claude_skills / "initialize-expectations").exists())
+        self.assertFalse((claude_skills / "expectations").exists())
         self.assertFalse(unmanaged.exists())
 
     def test_copy_mode_ignores_pycache_and_status_handles_uninstalled_and_corrupt_manifest(self):
@@ -589,7 +589,7 @@ class InstallerTests(unittest.TestCase):
         (home / ".claude").mkdir()
         before = snapshot_tree(home)
         self.assertEqual(self.run_ctl(["install", "--yes", "--mode", "copy"], env).returncode, 0)
-        pycache = home / ".claude" / "skills" / "initialize-expectations" / "scripts" / "__pycache__"
+        pycache = home / ".claude" / "skills" / "expectations" / "scripts" / "__pycache__"
         pycache.mkdir()
         (pycache / "initialize_expectations.cpython-312.pyc").write_bytes(b"bytecode")
 
@@ -644,7 +644,7 @@ class InstallerTests(unittest.TestCase):
 
         shim = home / ".local" / "bin" / "expectations-ctl"
         (work / "VERSION").write_text("0.2.0\n", encoding="utf-8")
-        skill_md = work / "skills" / "initialize-expectations" / "SKILL.md"
+        skill_md = work / "skills" / "expectations" / "SKILL.md"
         skill_md.write_text(skill_md.read_text(encoding="utf-8") + "\n<!-- v0.2.0 -->\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(work), "add", "."], check=True)
         subprocess.run(["git", "-C", str(work), "commit", "--quiet", "-m", "Release 0.2.0"], check=True)
@@ -655,7 +655,7 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("0.1.0", check.stdout)
         self.assertIn("0.2.0", check.stdout)
         self.assertIn("update available", check.stdout)
-        target_skill = home / ".claude" / "skills" / "initialize-expectations" / "SKILL.md"
+        target_skill = home / ".claude" / "skills" / "expectations" / "SKILL.md"
         self.assertNotIn("<!-- v0.2.0 -->", target_skill.read_text(encoding="utf-8"))
 
         dry = self.run_ctl_at(shim, ["update", "--dry-run"], env)
@@ -714,13 +714,13 @@ class InstallerTests(unittest.TestCase):
         shim = home / ".local" / "bin" / "expectations-ctl"
 
         (work / "VERSION").write_text("0.2.0\n", encoding="utf-8")
-        skill_md = work / "skills" / "initialize-expectations" / "SKILL.md"
+        skill_md = work / "skills" / "expectations" / "SKILL.md"
         skill_md.write_text(skill_md.read_text(encoding="utf-8") + "\n<!-- copy v0.2.0 -->\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(work), "add", "."], check=True)
         subprocess.run(["git", "-C", str(work), "commit", "--quiet", "-m", "Release 0.2.0"], check=True)
         subprocess.run(["git", "-C", str(work), "push", "--quiet", "origin", "main"], check=True)
 
-        copied_skill = home / ".claude" / "skills" / "initialize-expectations" / "SKILL.md"
+        copied_skill = home / ".claude" / "skills" / "expectations" / "SKILL.md"
         copied_skill.write_text(copied_skill.read_text(encoding="utf-8") + "\n<!-- local edit -->\n", encoding="utf-8")
 
         refused = self.run_ctl_at(shim, ["update"], env)
@@ -774,7 +774,7 @@ class InstallerTests(unittest.TestCase):
         shim = home / ".local" / "bin" / "expectations-ctl"
 
         (work / "VERSION").write_text("0.9.9\n", encoding="utf-8")
-        bad_script = work / "skills" / "initialize-expectations" / "scripts" / "initialize_expectations.py"
+        bad_script = work / "skills" / "expectations" / "scripts" / "initialize_expectations.py"
         bad_script.write_text("def broken(:\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(work), "add", "."], check=True)
         subprocess.run(["git", "-C", str(work), "commit", "--quiet", "-m", "Broken payload"], check=True)
@@ -825,9 +825,9 @@ class InstallerTests(unittest.TestCase):
         base_url = self.start_http_repo_server(REPO_ROOT)
         env["EXPECTATIONS_RAW_BASE_URL"] = base_url
 
-        # Drive true `curl -sSL <url>/install.sh | sh` over a real PTY (/dev/tty)
+        # Drive true `curl -fsSL <url>/install.sh | sh` over a real PTY (/dev/tty)
         rc, output = self.run_in_pty(
-            ["sh", "-c", f'curl -sSL "{base_url}/install.sh" | sh'],
+            ["sh", "-c", f'curl -fsSL "{base_url}/install.sh" | sh'],
             env=env,
             cwd=root,
             responses=[
@@ -847,9 +847,9 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(rc, 0, output)
         self.assertEqual(list(tmp_dir.iterdir()), [])
 
-        claude_skill = home / ".claude" / "skills" / "initialize-expectations"
-        codex_work = home / ".codex" / "skills" / "initialize-expectations"
-        codex_personal = home / ".codex-personal" / "skills" / "initialize-expectations"
+        claude_skill = home / ".claude" / "skills" / "expectations"
+        codex_work = home / ".codex" / "skills" / "expectations"
+        codex_personal = home / ".codex-personal" / "skills" / "expectations"
         for target in (claude_skill, codex_work, codex_personal):
             self.assertTrue(target.is_symlink(), f"Missing symlink {target}")
             self.assertTrue((target / "SKILL.md").is_file())
@@ -897,7 +897,7 @@ class InstallerTests(unittest.TestCase):
 
         # start_new_session=True detaches /dev/tty to simulate headless CI `curl | sh`
         proc = subprocess.run(
-            ["sh", "-c", f'curl -sSL "{base_url}/install.sh" | sh'],
+            ["sh", "-c", f'curl -fsSL "{base_url}/install.sh" | sh'],
             cwd=str(root),
             env=env,
             start_new_session=True,
@@ -910,7 +910,7 @@ class InstallerTests(unittest.TestCase):
 
         shim = home / ".local" / "bin" / "expectations-ctl"
         self.assertTrue(shim.is_symlink())
-        claude_skill = home / ".claude" / "skills" / "initialize-expectations"
+        claude_skill = home / ".claude" / "skills" / "expectations"
         self.assertTrue(claude_skill.is_symlink())
         self.assertTrue((claude_skill / "SKILL.md").is_file())
         self.assertTrue((claude_skill / "agents" / "openai.yaml").is_file())
@@ -996,7 +996,7 @@ class InstallerTests(unittest.TestCase):
 
         # Pipe with --yes --mode copy
         proc = subprocess.run(
-            ["sh", "-c", f'curl -sSL "{base_url}/install.sh" | sh -s -- --yes --mode copy'],
+            ["sh", "-c", f'curl -fsSL "{base_url}/install.sh" | sh -s -- --yes --mode copy'],
             cwd=str(root),
             env=env,
             check=False,
@@ -1009,7 +1009,7 @@ class InstallerTests(unittest.TestCase):
         shim = home / ".local" / "bin" / "expectations-ctl"
         self.assertTrue(shim.is_file())
         for sub in (".claude", ".codex"):
-            self.assertTrue((home / sub / "skills" / "initialize-expectations" / "SKILL.md").is_file())
+            self.assertTrue((home / sub / "skills" / "expectations" / "SKILL.md").is_file())
 
         (served / "VERSION").write_text("0.2.0\n", encoding="utf-8")
         upd = subprocess.run(
@@ -1047,7 +1047,7 @@ class InstallerTests(unittest.TestCase):
         )
         self.assertEqual(proc2.returncode, 0, proc2.stderr)
         self.assertEqual(list(tmp_dir.iterdir()), [])
-        self.assertTrue((home / ".cursor" / "skills" / "initialize-expectations" / "SKILL.md").is_file())
+        self.assertTrue((home / ".cursor" / "skills" / "expectations" / "SKILL.md").is_file())
 
         self.assertEqual(
             subprocess.run([str(shim), "uninstall"], env=env, check=False, capture_output=True, text=True).returncode,
@@ -1070,7 +1070,7 @@ class InstallerTests(unittest.TestCase):
         env["EXPECTATIONS_RAW_BASE_URL"] = base_url
 
         proc = subprocess.run(
-            ["sh", "-c", f'curl -sSL "{base_url}/install.sh" | sh -s -- --yes'],
+            ["sh", "-c", f'curl -fsSL "{base_url}/install.sh" | sh -s -- --yes'],
             cwd=str(root),
             env=env,
             check=False,
