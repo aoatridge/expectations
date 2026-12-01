@@ -359,12 +359,11 @@ def run_interactive_install_prompts(
         default_root = home / home_sub
         detected = default_root.is_dir()
         default_display = f"~/{home_sub}"
-        status_hint = f"detected {default_display}" if detected else f"default {default_display}"
         yn_hint = "[Y/n]" if detected else "[y/N]"
-        if not ask_yes_no(reader, f"Install for {display_name}? {yn_hint} ({status_hint}): ", default=detected):
+        if not ask_yes_no(reader, f"Install for {display_name}? {yn_hint}: ", default=detected):
             continue
 
-        raw_first = reader.ask(f"  {display_name} folder [{default_display}]: ")
+        raw_first = reader.ask(f"  {display_name} folder (press Enter for {default_display}, or type a path): ")
         if raw_first is None or not raw_first.strip():
             _add_target(harness_key, normalize_target_skill_path(str(default_root)))
         else:
@@ -372,7 +371,7 @@ def run_interactive_install_prompts(
                 _add_target(harness_key, normalize_target_skill_path(item))
 
         while True:
-            extra = reader.ask(f"  Add another {display_name} folder? (path, or Enter to continue): ")
+            extra = reader.ask(f"  Alternative {display_name} folder (optional — type a path, or Enter to continue): ")
             if extra is None:
                 break
             extra_stripped = extra.strip()
