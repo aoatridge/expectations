@@ -8,12 +8,13 @@ accept or reject suggested candidates before applying them with initialize_expec
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import importlib.util
 import json
 import os
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,60 @@ INIT_SCRIPT_PATH = SCRIPT_DIR / "initialize_expectations.py"
 
 SUPPORTED_TEXT_EXTENSIONS = frozenset({".jsonl", ".json", ".md", ".txt"})
 SUBJECT_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+DEFAULT_MAX_SESSION_BYTES = 2 * 1024 * 1024  # 2 MiB streaming cap per session file
+
+SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+        ),
+        "[REDACTED_PEM_KEY]",
+    ),
+    (
+        re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b"),
+        "[REDACTED_SECRET]",
+    ),
+    (
+        re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
+        "[REDACTED_SECRET]",
+    ),
+    (
+        re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+        "[REDACTED_SECRET]",
+    ),
+    (
+        re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+        "[REDACTED_SECRET]",
+    ),
+    (
+        re.compile(r"\bxox[bpars]-[A-Za-z0-9-]{10,}\b"),
+        "[REDACTED_SECRET]",
+    ),
+    (
+        re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+        "[REDACTED_JWT]",
+    ),
+    (
+        re.compile(r"(?i)\b(Bearer)\s+[A-Za-z0-9._~+/=-]{16,}"),
+        r"\1 [REDACTED]",
+    ),
+    (
+        re.compile(
+            r"""(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|token)(\s*[=:]\s*)(["']?)([^\s"'`,;]{6,})\3"""
+        ),
+        r"\1\2\3[REDACTED]\3",
+    ),
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Redact common API keys, tokens, passwords, JWTs, and PEM private keys from text."""
+    if not text:
+        return text
+    redacted = text
+    for pattern, replacement in SECRET_PATTERNS:
+        redacted = pattern.sub(replacement, redacted)
+    return redacted
 
 DIRECTIVE_PATTERN = re.compile(
     r"(?:"
@@ -323,14 +378,13 @@ def _paths_match_project(candidate_cwd: str | None, project_root: Path) -> bool:
 
 
 def _encoded_dir_matches_project(dir_name: str, project_root: Path) -> bool:
-    """Check whether an encoded harness project directory name matches project_root."""
+    """Check whether an encoded harness project directory name exactly matches project_root."""
     if not dir_name:
         return False
     variants = _encode_project_variants(project_root)
     lowered_dir = dir_name.lower()
     for variant in variants:
-        lv = variant.lower()
-        if lowered_dir == lv or lowered_dir.startswith(lv + "-"):
+        if lowered_dir == variant.lower():
             return True
     return False
 
@@ -480,15 +534,74 @@ def _build_session_entry(
     }
 
 
-def _iter_files_with_extensions(base: Path, extensions: frozenset[str]) -> list[Path]:
+def _iter_files_with_extensions(
+    base: Path,
+    extensions: frozenset[str],
+    skip_dirs: frozenset[str] = frozenset({"subagents"}),
+) -> list[Path]:
     found: list[Path] = []
     if not base.is_dir():
         return found
     for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".git"))
+        dirnames[:] = sorted(
+            d for d in dirnames if not d.startswith(".git") and d not in skip_dirs
+        )
         for filename in sorted(filenames):
             candidate = Path(dirpath) / filename
             if candidate.suffix.lower() in extensions:
+                found.append(candidate)
+    return found
+
+
+def _iter_codex_session_files(
+    sessions_dir: Path,
+    max_age_days: int | None = None,
+) -> list[Path]:
+    """Walk Codex sessions_dir, pruning YYYY/MM/DD directories older than max_age_days."""
+    found: list[Path] = []
+    if not sessions_dir.is_dir():
+        return found
+
+    cutoff_date = (
+        (datetime.now(timezone.utc) - timedelta(days=max_age_days)).date()
+        if max_age_days is not None and max_age_days >= 0
+        else None
+    )
+
+    for dirpath, dirnames, filenames in os.walk(sessions_dir):
+        current = Path(dirpath)
+        rel_parts = current.relative_to(sessions_dir).parts
+        pruned: list[str] = []
+        for dirname in sorted(dirnames, reverse=True):
+            if dirname.startswith(".git") or dirname == "subagents":
+                continue
+            if cutoff_date is not None:
+                # Prune YYYY, YYYY/MM, or YYYY/MM/DD directories strictly older than cutoff_date
+                if len(rel_parts) == 0 and len(dirname) == 4 and dirname.isdigit():
+                    if int(dirname) < cutoff_date.year:
+                        continue
+                elif len(rel_parts) == 1 and rel_parts[0].isdigit() and len(dirname) == 2 and dirname.isdigit():
+                    yr, mo = int(rel_parts[0]), int(dirname)
+                    if (yr, mo) < (cutoff_date.year, cutoff_date.month):
+                        continue
+                elif (
+                    len(rel_parts) == 2
+                    and rel_parts[0].isdigit()
+                    and rel_parts[1].isdigit()
+                    and len(dirname) == 2
+                    and dirname.isdigit()
+                ):
+                    try:
+                        dir_date = datetime(int(rel_parts[0]), int(rel_parts[1]), int(dirname)).date()
+                        if dir_date < cutoff_date:
+                            continue
+                    except ValueError:
+                        pass
+            pruned.append(dirname)
+        dirnames[:] = pruned
+        for filename in sorted(filenames):
+            candidate = current / filename
+            if candidate.suffix.lower() == ".jsonl":
                 found.append(candidate)
     return found
 
@@ -502,25 +615,50 @@ def discover_sessions(
     cursor_dirs: list[str] | None = None,
     explicit_paths: list[str] | None = None,
     limit: int = 20,
+    max_age_days: int | None = None,
 ) -> dict[str, Any]:
-    """Discover past session files across supported harnesses and explicit paths."""
+    """Discover past session files across supported harnesses and explicit paths.
+
+    Filters encoded project directories before opening files, stats and sorts candidates
+    newest-first, and stops peeking once `limit` matching sessions are found.
+    """
     project_root: Path | None = None
-    if not all_projects:
+    warnings: list[str] = []
+    if all_projects:
+        warnings.append(
+            "WARNING: --all-projects is enabled; sessions from other projects may be included."
+        )
+    else:
         raw_project = project if project is not None else Path.cwd()
         try:
             project_root = raw_project.expanduser().resolve()
         except OSError:
             project_root = raw_project
 
-    sessions: list[dict[str, Any]] = []
-    warnings: list[str] = []
-    seen_files: set[str] = set()
+    # Collect candidate records using stat() only — no transcript files opened yet.
+    # Tuple: (mtime, size_bytes, harness_name, path, source_root, dir_matches, is_explicit)
+    candidates: list[tuple[float, int, str, Path, Path, bool, bool]] = []
+    seen_candidate_paths: set[str] = set()
 
-    def _add_session(entry: dict[str, Any]) -> None:
-        key = entry["path"]
-        if key not in seen_files:
-            seen_files.add(key)
-            sessions.append(entry)
+    def _queue_candidate(
+        h_name: str,
+        fpath: Path,
+        source_root: Path,
+        dir_matches: bool,
+        is_explicit: bool = False,
+    ) -> None:
+        key = str(fpath)
+        if key in seen_candidate_paths:
+            return
+        seen_candidate_paths.add(key)
+        try:
+            st = fpath.stat()
+            mtime = st.st_mtime
+            size_bytes = st.st_size
+        except OSError:
+            mtime = 0.0
+            size_bytes = 0
+        candidates.append((mtime, size_bytes, h_name, fpath, source_root, dir_matches, is_explicit))
 
     # 1. Explicit / generic paths (always included if they exist)
     if explicit_paths:
@@ -531,14 +669,14 @@ def discover_sessions(
                 continue
             resolved = candidate.resolve()
             if resolved.is_file():
-                cwd = _peek_session_cwd(resolved)
-                _add_session(_build_session_entry("generic", resolved, resolved.parent, cwd))
+                _queue_candidate("generic", resolved, resolved.parent, True, is_explicit=True)
             elif resolved.is_dir():
-                for file_path in _iter_files_with_extensions(resolved, SUPPORTED_TEXT_EXTENSIONS):
-                    cwd = _peek_session_cwd(file_path)
-                    _add_session(_build_session_entry("generic", file_path, resolved, cwd))
+                for file_path in _iter_files_with_extensions(
+                    resolved, SUPPORTED_TEXT_EXTENSIONS, skip_dirs=frozenset()
+                ):
+                    _queue_candidate("generic", file_path, resolved, True, is_explicit=True)
 
-    # 2. Claude Code (~/.claude/projects/<encoded>/*.jsonl)
+    # 2. Claude Code (~/.claude/projects/<encoded>/*.jsonl) — filter dirs before opening files
     if harness in ("all", "claude"):
         for claude_root in get_claude_roots(claude_dirs):
             projects_dir = claude_root / "projects"
@@ -557,13 +695,12 @@ def discover_sessions(
                     if project_root is None
                     else _encoded_dir_matches_project(proj_dir.name, project_root)
                 )
-                for jsonl_file in _iter_files_with_extensions(proj_dir, frozenset({".jsonl"})):
-                    cwd = _peek_session_cwd(jsonl_file)
-                    if project_root is not None:
-                        cwd_matches = _paths_match_project(cwd, project_root)
-                        if not (dir_matches or cwd_matches):
-                            continue
-                    _add_session(_build_session_entry("claude", jsonl_file, claude_root, cwd))
+                if project_root is not None and not dir_matches:
+                    continue
+                for jsonl_file in _iter_files_with_extensions(
+                    proj_dir, frozenset({".jsonl"}), skip_dirs=frozenset({"subagents"})
+                ):
+                    _queue_candidate("claude", jsonl_file, claude_root, dir_matches)
 
     # 3. Codex ($CODEX_HOME/sessions, ~/.codex/sessions, ~/.codex*/sessions)
     if harness in ("all", "codex"):
@@ -571,37 +708,46 @@ def discover_sessions(
             sessions_dir = codex_root / "sessions"
             if not sessions_dir.is_dir():
                 continue
-            for jsonl_file in _iter_files_with_extensions(sessions_dir, frozenset({".jsonl"})):
-                cwd = _peek_session_cwd(jsonl_file)
-                if project_root is not None and not _paths_match_project(cwd, project_root):
-                    continue
-                _add_session(_build_session_entry("codex", jsonl_file, codex_root, cwd))
+            for jsonl_file in _iter_codex_session_files(sessions_dir, max_age_days=max_age_days):
+                _queue_candidate("codex", jsonl_file, codex_root, False)
 
     # 4. Cursor (~/.cursor/projects/*/agent-transcripts/*, ~/.cursor/chats/*, custom dirs)
     if harness in ("all", "cursor"):
         for cursor_root in get_cursor_roots(cursor_dirs):
-            candidate_files: list[tuple[Path, str | None]] = []
             projects_dir = cursor_root / "projects"
             if projects_dir.is_dir():
                 try:
                     for proj_dir in sorted(projects_dir.iterdir()):
                         if not proj_dir.is_dir():
                             continue
+                        dir_matches = (
+                            True
+                            if project_root is None
+                            else _encoded_dir_matches_project(proj_dir.name, project_root)
+                        )
+                        if project_root is not None and not dir_matches:
+                            continue
                         transcripts_dir = proj_dir / "agent-transcripts"
                         if not transcripts_dir.is_dir():
                             continue
                         for fpath in _iter_files_with_extensions(
-                            transcripts_dir, SUPPORTED_TEXT_EXTENSIONS
+                            transcripts_dir,
+                            SUPPORTED_TEXT_EXTENSIONS,
+                            skip_dirs=frozenset({"subagents"}),
                         ):
-                            candidate_files.append((fpath, proj_dir.name))
+                            _queue_candidate("cursor", fpath, cursor_root, dir_matches)
                 except OSError as error:
                     warnings.append(f"Could not read {projects_dir}: {error}")
 
             for sub_name in ("chats", "transcripts"):
                 sub_dir = cursor_root / sub_name
                 if sub_dir.is_dir():
-                    for fpath in _iter_files_with_extensions(sub_dir, SUPPORTED_TEXT_EXTENSIONS):
-                        candidate_files.append((fpath, None))
+                    for fpath in _iter_files_with_extensions(
+                        sub_dir,
+                        SUPPORTED_TEXT_EXTENSIONS,
+                        skip_dirs=frozenset({"subagents"}),
+                    ):
+                        _queue_candidate("cursor", fpath, cursor_root, False)
 
             # If a user passed --cursor-dir pointing directly at a transcripts folder
             if cursor_dirs and str(cursor_root) in {
@@ -609,34 +755,43 @@ def discover_sessions(
             }:
                 for fpath in sorted(cursor_root.iterdir()):
                     if fpath.is_file() and fpath.suffix.lower() in SUPPORTED_TEXT_EXTENSIONS:
-                        candidate_files.append((fpath, None))
+                        _queue_candidate("cursor", fpath, cursor_root, False)
 
-            for fpath, encoded_proj in candidate_files:
-                cwd = _peek_session_cwd(fpath)
-                if project_root is not None:
-                    dir_matches = (
-                        _encoded_dir_matches_project(encoded_proj, project_root)
-                        if encoded_proj
-                        else False
-                    )
-                    cwd_matches = _paths_match_project(cwd, project_root)
-                    if not (dir_matches or cwd_matches):
-                        continue
-                _add_session(_build_session_entry("cursor", fpath, cursor_root, cwd))
+    # Sort all candidates newest-first by mtime BEFORE opening/peeking any transcript
+    candidates.sort(key=lambda item: (item[0], str(item[3])), reverse=True)
 
-    sessions.sort(key=lambda item: (item["_mtime"], item["path"]), reverse=True)
-    total_found = len(sessions)
-    if limit > 0:
-        sessions = sessions[:limit]
+    sessions: list[dict[str, Any]] = []
+    for mtime, size_bytes, h_name, fpath, source_root, dir_matches, is_explicit in candidates:
+        if limit > 0 and len(sessions) >= limit:
+            break
+        cwd = _peek_session_cwd(fpath)
+        if not is_explicit and project_root is not None:
+            if cwd:
+                # Whenever a session records a cwd, require that cwd to match project_root.
+                if not _paths_match_project(cwd, project_root):
+                    continue
+            elif not dir_matches:
+                continue
+        entry = {
+            "harness": h_name,
+            "session_id": fpath.stem,
+            "path": str(fpath),
+            "source_root": str(source_root),
+            "project_cwd": cwd,
+            "modified_at": (
+                datetime.fromtimestamp(mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                if mtime
+                else ""
+            ),
+            "size_bytes": size_bytes,
+        }
+        sessions.append(entry)
 
-    cleaned_sessions = [
-        {k: v for k, v in item.items() if k != "_mtime"} for item in sessions
-    ]
     return {
         "project": str(project_root) if project_root is not None else None,
         "harness": harness,
-        "total_found": total_found,
-        "sessions": cleaned_sessions,
+        "total_found": len(sessions),
+        "sessions": sessions,
         "warnings": warnings,
     }
 
@@ -783,10 +938,10 @@ def parse_session_file(
     roles: frozenset[str] = frozenset({"user", "assistant"}),
     max_turns: int = 80,
     max_chars: int = 1200,
+    max_bytes: int = DEFAULT_MAX_SESSION_BYTES,
 ) -> dict[str, Any]:
-    """Read and normalize a session transcript file gracefully."""
+    """Stream and normalize a session transcript file gracefully, capping bytes and keeping the last N turns."""
     warnings: list[str] = []
-    turns: list[dict[str, Any]] = []
     malformed_lines = 0
     detected_cwd: str | None = None
     session_id = path.stem
@@ -804,8 +959,113 @@ def parse_session_file(
             "warnings": warnings,
         }
 
+    suffix = path.suffix.lower()
+    turns_window: deque[dict[str, Any]] = deque(maxlen=max_turns if max_turns > 0 else None)
+    turn_counter = 0
+    last_pair: tuple[str, str] | None = None
+    truncated_bytes = False
+
+    def _record_turn(role: str, text: str, ts: str | None) -> None:
+        nonlocal turn_counter, last_pair
+        # Deduplicate identical consecutive (role, text) pairs (e.g. Codex event_msg + response_item)
+        if last_pair is not None and last_pair[0] == role and last_pair[1] == text:
+            return
+        last_pair = (role, text)
+        turn_counter += 1
+        if role not in roles:
+            return
+        cleaned = redact_secrets(text)
+        if max_chars > 0 and len(cleaned) > max_chars:
+            cleaned = cleaned[: max_chars - 3].rstrip() + "..."
+        turns_window.append(
+            {
+                "turn_index": turn_counter,
+                "role": role,
+                "text": cleaned,
+                "timestamp": ts,
+            }
+        )
+
     try:
-        raw_text = path.read_text(encoding="utf-8", errors="replace")
+        if suffix == ".jsonl":
+            bytes_read = 0
+            with path.open("rb") as handle:
+                for raw_bytes in handle:
+                    bytes_read += len(raw_bytes)
+                    if max_bytes > 0 and bytes_read > max_bytes:
+                        truncated_bytes = True
+                        break
+                    line = raw_bytes.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        malformed_lines += 1
+                        continue
+                    if not isinstance(record, dict):
+                        malformed_lines += 1
+                        continue
+                    if detected_cwd is None:
+                        detected_cwd = _extract_cwd_from_record(record)
+                    if session_id == path.stem:
+                        for id_key in ("sessionId", "session_id"):
+                            if isinstance(record.get(id_key), str) and record[id_key].strip():
+                                session_id = record[id_key].strip()
+                                break
+                        payload = record.get("payload")
+                        if (
+                            session_id == path.stem
+                            and isinstance(payload, dict)
+                            and isinstance(payload.get("id"), str)
+                            and payload["id"].strip()
+                        ):
+                            session_id = payload["id"].strip()
+
+                    extracted = _extract_turn_from_json_record(record)
+                    if extracted is not None:
+                        _record_turn(extracted[0], extracted[1], extracted[2])
+        else:
+            with path.open("rb") as handle:
+                if max_bytes > 0:
+                    raw_bytes = handle.read(max_bytes + 1)
+                    if len(raw_bytes) > max_bytes:
+                        truncated_bytes = True
+                        raw_bytes = raw_bytes[:max_bytes]
+                else:
+                    raw_bytes = handle.read()
+            raw_text = raw_bytes.decode("utf-8", errors="replace")
+
+            if suffix == ".json":
+                try:
+                    data = json.loads(raw_text)
+                except json.JSONDecodeError as error:
+                    warnings.append(f"Malformed JSON in {path}: {error}")
+                    data = None
+
+                items: list[Any] = []
+                if isinstance(data, list):
+                    items = data
+                elif isinstance(data, dict):
+                    detected_cwd = _extract_cwd_from_record(data)
+                    if isinstance(data.get("session_id"), str) and data["session_id"].strip():
+                        session_id = data["session_id"].strip()
+                    elif isinstance(data.get("id"), str) and data["id"].strip():
+                        session_id = data["id"].strip()
+                    for container_key in ("messages", "turns", "conversation", "bubbles", "history"):
+                        if isinstance(data.get(container_key), list):
+                            items = data[container_key]
+                            break
+                for entry in items:
+                    if not isinstance(entry, dict):
+                        malformed_lines += 1
+                        continue
+                    extracted = _extract_turn_from_json_record(entry)
+                    if extracted is not None:
+                        _record_turn(extracted[0], extracted[1], extracted[2])
+            else:
+                for turn in _parse_plain_text_transcript(raw_text):
+                    _record_turn(turn["role"], turn["text"], turn["timestamp"])
     except OSError as error:
         warnings.append(f"Could not read {path}: {error}")
         return {
@@ -819,92 +1079,10 @@ def parse_session_file(
             "warnings": warnings,
         }
 
-    suffix = path.suffix.lower()
-    raw_turns: list[tuple[str, str, str | None]] = []
-
-    if suffix == ".jsonl":
-        for raw_line in raw_text.splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                malformed_lines += 1
-                continue
-            if not isinstance(record, dict):
-                malformed_lines += 1
-                continue
-            if detected_cwd is None:
-                detected_cwd = _extract_cwd_from_record(record)
-            if session_id == path.stem:
-                for id_key in ("sessionId", "session_id"):
-                    if isinstance(record.get(id_key), str) and record[id_key].strip():
-                        session_id = record[id_key].strip()
-                        break
-                payload = record.get("payload")
-                if (
-                    session_id == path.stem
-                    and isinstance(payload, dict)
-                    and isinstance(payload.get("id"), str)
-                    and payload["id"].strip()
-                ):
-                    session_id = payload["id"].strip()
-
-            extracted = _extract_turn_from_json_record(record)
-            if extracted is not None:
-                # Deduplicate identical consecutive (role, text) pairs (e.g. Codex event_msg + response_item)
-                if raw_turns and raw_turns[-1][0] == extracted[0] and raw_turns[-1][1] == extracted[1]:
-                    continue
-                raw_turns.append(extracted)
-    elif suffix == ".json":
-        try:
-            data = json.loads(raw_text)
-        except json.JSONDecodeError as error:
-            warnings.append(f"Malformed JSON in {path}: {error}")
-            data = None
-
-        items: list[Any] = []
-        if isinstance(data, list):
-            items = data
-        elif isinstance(data, dict):
-            detected_cwd = _extract_cwd_from_record(data)
-            if isinstance(data.get("session_id"), str) and data["session_id"].strip():
-                session_id = data["session_id"].strip()
-            elif isinstance(data.get("id"), str) and data["id"].strip():
-                session_id = data["id"].strip()
-            for container_key in ("messages", "turns", "conversation", "bubbles", "history"):
-                if isinstance(data.get(container_key), list):
-                    items = data[container_key]
-                    break
-        for entry in items:
-            if not isinstance(entry, dict):
-                malformed_lines += 1
-                continue
-            extracted = _extract_turn_from_json_record(entry)
-            if extracted is not None:
-                raw_turns.append(extracted)
-    else:
-        for turn in _parse_plain_text_transcript(raw_text):
-            raw_turns.append((turn["role"], turn["text"], turn["timestamp"]))
-
-    for idx, (role, text, ts) in enumerate(raw_turns, start=1):
-        if role not in roles:
-            continue
-        clipped = text
-        if max_chars > 0 and len(clipped) > max_chars:
-            clipped = clipped[: max_chars - 3].rstrip() + "..."
-        turns.append(
-            {
-                "turn_index": idx,
-                "role": role,
-                "text": clipped,
-                "timestamp": ts,
-            }
+    if truncated_bytes:
+        warnings.append(
+            f"Reached {max_bytes}-byte read cap for {path.name}; truncated remaining content."
         )
-        if max_turns > 0 and len(turns) >= max_turns:
-            break
-
     if malformed_lines:
         warnings.append(f"Skipped {malformed_lines} malformed record(s) in {path.name}")
 
@@ -914,7 +1092,7 @@ def parse_session_file(
         "path": str(path),
         "project_cwd": detected_cwd,
         "modified_at": _iso_mtime(path),
-        "turns": turns,
+        "turns": list(turns_window),
         "malformed_lines": malformed_lines,
         "warnings": warnings,
     }
@@ -1021,11 +1199,15 @@ def _infer_scope_from_text(
     session_cwd: str | None = None,
     root: Path | None = None,
     global_file: Path | None = None,
+    boundaries: list[dict[str, Any]] | None = None,
+    extra_generic_names: frozenset[str] | None = None,
+    placement_cache: dict[tuple[str, str], Path] | None = None,
 ) -> Path:
     """Resolve the tightest owning app/project directory using hierarchical placement rules.
 
     Prefers explicit path or app-name matches in text, then nearest owning app boundary
     for default_scope_dir or session_cwd, avoiding root-level dumping for app-specific rules.
+    Reuses precomputed boundaries and memoizes by (anchor, text) when provided.
     """
     if init_mod is None:
         init_mod = _load_initialize_module()
@@ -1040,16 +1222,23 @@ def _infer_scope_from_text(
         except (OSError, ValueError):
             pass
 
+    cache_key = (str(anchor), text)
+    if placement_cache is not None and cache_key in placement_cache:
+        return placement_cache[cache_key]
+
     placement = init_mod.recommend_placement(
         anchor,
         text=text,
         root=root,
         global_file=global_file,
+        boundaries=boundaries,
+        extra_generic_names=extra_generic_names,
     )
     recommended = Path(placement["recommended_path"])
-    if recommended.is_dir():
-        return recommended
-    return default_scope_dir
+    result = recommended if recommended.is_dir() else default_scope_dir
+    if placement_cache is not None:
+        placement_cache[cache_key] = result
+    return result
 
 
 def extract_candidates_from_transcripts(
@@ -1058,12 +1247,18 @@ def extract_candidates_from_transcripts(
     repo_root: Path,
     root: Path | None = None,
     global_file: Path | None = None,
+    init_mod: Any | None = None,
 ) -> dict[str, Any]:
     """Extract candidate expectations and compare against existing resolved EXPECTATIONS.md.
 
     Strictly read-only: never writes to any file.
+    Discovers app boundaries once per run and redacts secrets before extraction.
     """
-    init_mod = _load_initialize_module()
+    if init_mod is None:
+        init_mod = _load_initialize_module()
+    boundaries = init_mod.discover_app_boundaries(repo_root)
+    extra_generic_names = init_mod.load_repo_generic_app_names(repo_root)
+    placement_cache: dict[tuple[str, str], Path] = {}
     resolved_cache: dict[str, dict[str, dict[str, Any]]] = {}
 
     def _get_existing_by_subject(scope_dir: Path) -> dict[str, dict[str, Any]]:
@@ -1092,7 +1287,7 @@ def extract_candidates_from_transcripts(
             if turn.get("role") != "user":
                 continue
             turn_index = turn.get("turn_index", 0)
-            turn_text = turn.get("text", "")
+            turn_text = redact_secrets(turn.get("text", ""))
             for clause in _split_candidate_clauses(turn_text):
                 if clause.endswith("?"):
                     continue
@@ -1101,7 +1296,7 @@ def extract_candidates_from_transcripts(
                 if not DIRECTIVE_PATTERN.search(clause):
                     continue
 
-                expectation = _normalize_rule_text(clause)
+                expectation = redact_secrets(_normalize_rule_text(clause))
                 if len(expectation) < 12:
                     continue
 
@@ -1113,6 +1308,9 @@ def extract_candidates_from_transcripts(
                     session_cwd=session_cwd,
                     root=root,
                     global_file=global_file,
+                    boundaries=boundaries,
+                    extra_generic_names=extra_generic_names,
+                    placement_cache=placement_cache,
                 )
                 rel_scope = scope_dir.relative_to(repo_root).as_posix() or "."
                 existing_by_subject = _get_existing_by_subject(scope_dir)
@@ -1125,7 +1323,7 @@ def extract_candidates_from_transcripts(
                     "session_id": session_id,
                     "session_path": session_path,
                     "turn_index": turn_index,
-                    "snippet": clause[:160],
+                    "snippet": redact_secrets(clause)[:160],
                 }
 
                 # Check against existing resolved expectations at this scope
@@ -1480,6 +1678,12 @@ def run(arguments: list[str] | None = None) -> int:
     args = parser.parse_args(arguments)
 
     try:
+        if getattr(args, "all_projects", False):
+            print(
+                "Warning: --all-projects is enabled; sessions from other projects may be included.",
+                file=sys.stderr,
+            )
+
         if args.subcommand == "discover":
             project_path = Path(args.project) if args.project else None
             result = discover_sessions(

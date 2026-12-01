@@ -3,6 +3,8 @@
 import fcntl
 import functools
 import http.server
+import importlib.machinery
+import importlib.util
 import json
 import os
 import pty
@@ -16,6 +18,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 REPO_ROOT = Path(__file__).parents[1].resolve()
@@ -1117,6 +1120,136 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue(global_exp.is_file())
         self.assertEqual(global_exp.read_text(encoding="utf-8"), global_content)
         self.assertEqual(snapshot_tree(home), before)
+
+    # --- Regression tests for H6 ---
+
+    def _load_ctl_module(self):
+        loader = importlib.machinery.SourceFileLoader("expectations_ctl_mod", str(CTL_PATH))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        return module
+
+    def test_h6_remote_install_updates_without_git_and_falls_back_on_failed_clone_and_uses_shallow_clone(self):
+        root, home, env = self.make_sandbox()
+        tmp_dir = root / "tmp"
+        tmp_dir.mkdir()
+        env["TMPDIR"] = str(tmp_dir)
+        (home / ".claude").mkdir()
+
+        served = root / "served_repo"
+        served.mkdir()
+        shutil.copy2(REPO_ROOT / "install.sh", served / "install.sh")
+        shutil.copy2(REPO_ROOT / "VERSION", served / "VERSION")
+        (served / "bin").mkdir()
+        shutil.copy2(REPO_ROOT / "bin" / "expectations-ctl", served / "bin" / "expectations-ctl")
+        shutil.copytree(REPO_ROOT / "skills", served / "skills")
+
+        base_url = self.start_http_repo_server(served)
+        env["EXPECTATIONS_RAW_BASE_URL"] = base_url
+        # Intentionally leave EXPECTATIONS_REMOTE_URL unset so install.sh records default REMOTE_GIT_URL!
+        env.pop("EXPECTATIONS_REMOTE_URL", None)
+
+        install_proc = subprocess.run(
+            ["sh", "-c", f'curl -fsSL "{base_url}/install.sh" | sh -s -- --yes'],
+            cwd=str(root),
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(install_proc.returncode, 0, install_proc.stderr)
+
+        shim = home / ".local" / "bin" / "expectations-ctl"
+        self.assertTrue(shim.is_file())
+
+        # Verify manifest recorded BOTH remote_url and raw_base_url (default curl | sh install)
+        status_proc = subprocess.run(
+            [str(shim), "status", "--json"],
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(status_proc.returncode, 0, status_proc.stderr)
+        status_data = json.loads(status_proc.stdout)
+        self.assertEqual(status_data["source"]["kind"], "remote")
+        self.assertTrue(status_data["source"]["remote_url"])
+        self.assertEqual(status_data["source"]["raw_base_url"], base_url)
+
+        # 1. Update with a PATH that has python3 but NO git -> succeeds via HTTP raw_base_url
+        (served / "VERSION").write_text("0.2.0\n", encoding="utf-8")
+        no_git_bin = root / "no_git_bin"
+        no_git_bin.mkdir()
+        (no_git_bin / "python3").symlink_to(sys.executable)
+        no_git_env = dict(env)
+        no_git_env["PATH"] = str(no_git_bin)
+
+        upd_no_git = subprocess.run(
+            [sys.executable, str(shim), "update"],
+            env=no_git_env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(upd_no_git.returncode, 0, upd_no_git.stderr)
+        self.assertIn("Updated expectations 0.1.0 -> 0.2.0", upd_no_git.stdout)
+
+        # 2. Failed git clone (non-zero exit) on a git-backed source with raw_base_url falls back to HTTP
+        ctl_mod = self._load_ctl_module()
+        with tempfile.TemporaryDirectory() as stage_dir:
+            source_meta = {
+                "kind": "local",
+                "remote_url": "https://invalid.example.invalid/repo.git",
+                "raw_base_url": base_url,
+                "git_ref": "main",
+            }
+            failed_proc = subprocess.CompletedProcess(
+                args=["git", "clone"], returncode=128, stdout="", stderr="fatal: proxy blocked git"
+            )
+            with mock.patch.object(ctl_mod.shutil, "which", return_value="/usr/bin/git"), mock.patch.object(
+                ctl_mod.subprocess, "run", return_value=failed_proc
+            ):
+                staged_root, meta, ref = ctl_mod.stage_update_source(
+                    source_meta, requested_ref=None, staging_parent=Path(stage_dir)
+                )
+            self.assertEqual((staged_root / "VERSION").read_text(encoding="utf-8").strip(), "0.2.0")
+            self.assertEqual(ref, "main")
+
+        # 3. When git IS used, _stage_via_git prefers shallow clone (--depth 1)
+        recorded_cmds: list[list[str]] = []
+        orig_run = ctl_mod.subprocess.run
+
+        def _spy_run(cmd, *args, **kwargs):
+            recorded_cmds.append(list(cmd))
+            return orig_run(cmd, *args, **kwargs)
+
+        # Create a real local git repo to clone from
+        git_src = root / "git_src_repo"
+        git_src.mkdir()
+        shutil.copy2(REPO_ROOT / "VERSION", git_src / "VERSION")
+        (git_src / "bin").mkdir()
+        shutil.copy2(REPO_ROOT / "bin" / "expectations-ctl", git_src / "bin" / "expectations-ctl")
+        shutil.copytree(REPO_ROOT / "skills", git_src / "skills")
+        subprocess.run(["git", "init", "--quiet", "-b", "main", str(git_src)], check=True)
+        subprocess.run(["git", "-C", str(git_src), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(git_src), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(git_src), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(git_src), "commit", "--quiet", "-m", "init"], check=True)
+
+        with tempfile.TemporaryDirectory() as stage_dir2:
+            with mock.patch.object(ctl_mod.subprocess, "run", side_effect=_spy_run):
+                staged_git, _, _ = ctl_mod.stage_update_source(
+                    {"kind": "local", "path": str(git_src), "git_ref": "main"},
+                    requested_ref=None,
+                    staging_parent=Path(stage_dir2),
+                )
+            self.assertTrue((staged_git / "VERSION").is_file())
+
+        clone_cmds = [c for c in recorded_cmds if len(c) >= 2 and c[1] == "clone"]
+        self.assertTrue(clone_cmds, f"Expected a git clone command, got {recorded_cmds}")
+        self.assertIn("--depth", clone_cmds[0])
+        self.assertIn("1", clone_cmds[0])
 
 
 if __name__ == "__main__":

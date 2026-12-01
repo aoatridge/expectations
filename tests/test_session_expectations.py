@@ -1,5 +1,6 @@
 """Verify multi-harness session discovery, reading, candidate suggestion, and accept/reject flow."""
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -7,6 +8,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+
+
+def _load_session_module():
+    spec = importlib.util.spec_from_file_location("session_expectations", SESSION_SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 SKILL_DIR = Path(__file__).parents[1] / "skills" / "expectations"
@@ -601,6 +610,288 @@ class SessionExpectationsTests(unittest.TestCase):
         self.assertIn("Suggest Expectations from Current or Past Sessions", skill_text)
         self.assertIn("explicit user accept/reject", skill_text)
         self.assertIn("Never silently auto-write", skill_text)
+
+    # --- Regression tests for H3, H4, H7 ---
+
+    def test_h3_suggest_discovers_boundaries_once_and_memoizes_placement(self):
+        _, home, repo, _, _ = self.make_sandbox()
+        for app_name in ("billing", "inventory", "shipping"):
+            app_dir = repo / "apps" / app_name
+            app_dir.mkdir(parents=True)
+            (app_dir / "apps.py").write_text(f"# {app_name}\n", encoding="utf-8")
+
+        sess_mod = _load_session_module()
+        init_mod = sess_mod._load_initialize_module()
+
+        transcripts = [
+            {
+                "harness": "claude",
+                "session_id": f"s-{idx}",
+                "path": f"/tmp/s-{idx}.jsonl",
+                "project_cwd": str(repo),
+                "turns": [
+                    {
+                        "turn_index": 1,
+                        "role": "user",
+                        "text": (
+                            "Always use Decimal in billing.\n"
+                            "Never skip SKU checks in inventory.\n"
+                            "Always cache shipping quotes.\n"
+                            "Always use Decimal in billing.\n"
+                        ),
+                    }
+                ],
+            }
+            for idx in range(5)
+        ]
+
+        global_file = home / ".expectations" / "EXPECTATIONS.md"
+        with mock.patch.object(
+            init_mod, "discover_app_boundaries", wraps=init_mod.discover_app_boundaries
+        ) as discover_spy, mock.patch.object(
+            init_mod, "recommend_placement", wraps=init_mod.recommend_placement
+        ) as recommend_spy:
+            result = sess_mod.extract_candidates_from_transcripts(
+                transcripts=transcripts,
+                target_dir=repo,
+                repo_root=repo,
+                global_file=global_file,
+                init_mod=init_mod,
+            )
+
+        # discover_app_boundaries MUST be called only ONCE across all 20 directive clauses
+        self.assertEqual(discover_spy.call_count, 1)
+        # 3 distinct clauses repeated across 5 sessions -> memoized to only 3 recommend_placement calls
+        self.assertEqual(recommend_spy.call_count, 3)
+        self.assertEqual(len(result["candidates"]), 3)
+
+    def test_h4_discovery_filters_dirs_skips_subagents_stops_at_limit_and_streams_turns(self):
+        _, home, repo, other_repo, env = self.make_sandbox()
+        sess_mod = _load_session_module()
+
+        # 1. Claude: matching project dir with 5 sessions + subagents/*.jsonl, plus unrelated project dir
+        encoded_repo = str(repo).replace("/", "-")
+        encoded_other = str(other_repo).replace("/", "-")
+        claude_proj = home / ".claude" / "projects" / encoded_repo
+        claude_subagents = claude_proj / "subagents"
+        claude_other = home / ".claude" / "projects" / encoded_other
+        claude_subagents.mkdir(parents=True)
+        claude_other.mkdir(parents=True)
+
+        # Unrelated project session (must NEVER be opened/peeked)
+        other_file = claude_other / "other.jsonl"
+        other_file.write_text(
+            json.dumps({"type": "user", "cwd": str(other_repo), "message": {"role": "user", "content": "hi"}}) + "\n",
+            encoding="utf-8",
+        )
+
+        # Subagent session inside matching project dir (must NEVER be returned as top-level session)
+        subagent_file = claude_subagents / "sub-1.jsonl"
+        subagent_file.write_text(
+            json.dumps({"type": "user", "cwd": str(repo), "message": {"role": "user", "content": "subagent"}}) + "\n",
+            encoding="utf-8",
+        )
+
+        # 5 matching sessions with distinct mtimes (newest is sess-4)
+        for idx in range(5):
+            fpath = claude_proj / f"sess-{idx}.jsonl"
+            fpath.write_text(
+                json.dumps({"type": "user", "cwd": str(repo), "message": {"role": "user", "content": f"turn {idx}"}})
+                + "\n",
+                encoding="utf-8",
+            )
+            os.utime(fpath, (1_700_000_000 + idx * 100, 1_700_000_000 + idx * 100))
+        # Give subagent an even newer mtime to ensure it is excluded by directory skipping, not limit
+        os.utime(subagent_file, (1_700_010_000, 1_700_010_000))
+
+        peeked_paths: list[Path] = []
+        orig_peek = sess_mod._peek_session_cwd
+
+        def _spy_peek(path: Path, max_lines: int = 30):
+            peeked_paths.append(path)
+            return orig_peek(path, max_lines=max_lines)
+
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(home)
+        try:
+            with mock.patch.object(sess_mod, "_peek_session_cwd", side_effect=_spy_peek):
+                disc = sess_mod.discover_sessions(
+                    project=repo,
+                    harness="claude",
+                    limit=2,
+                )
+        finally:
+            if old_home is not None:
+                os.environ["HOME"] = old_home
+
+        # Only 2 newest sessions returned, only 2 peeked (stopped at limit),
+        # unrelated project dir and subagents/*.jsonl never peeked
+        self.assertEqual(len(disc["sessions"]), 2)
+        self.assertEqual([Path(s["path"]).name for s in disc["sessions"]], ["sess-4.jsonl", "sess-3.jsonl"])
+        self.assertEqual(len(peeked_paths), 2)
+        self.assertNotIn(other_file, peeked_paths)
+        self.assertNotIn(subagent_file, peeked_paths)
+
+        # 2. Codex YYYY/MM/DD pruning by max_age_days
+        old_codex_dir = home / ".codex" / "sessions" / "2020" / "01" / "01"
+        old_codex_dir.mkdir(parents=True)
+        old_codex_file = old_codex_dir / "old.jsonl"
+        old_codex_file.write_text(
+            json.dumps({"type": "session_meta", "payload": {"id": "old-1", "cwd": str(repo)}}) + "\n",
+            encoding="utf-8",
+        )
+        pruned_files = sess_mod._iter_codex_session_files(home / ".codex" / "sessions", max_age_days=30)
+        self.assertEqual(pruned_files, [])
+
+        # 3. parse_session_file streams, caps bytes, and keeps the LAST N turns
+        big_jsonl = claude_proj / "big-stream.jsonl"
+        lines = [
+            json.dumps(
+                {
+                    "type": "user",
+                    "cwd": str(repo),
+                    "message": {"role": "user", "content": f"Rule number {i}: always keep turn {i}."},
+                }
+            )
+            for i in range(1, 31)
+        ]
+        big_jsonl.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        # Keep last 5 turns
+        parsed_last = sess_mod.parse_session_file(big_jsonl, harness="claude", max_turns=5)
+        self.assertEqual(len(parsed_last["turns"]), 5)
+        self.assertEqual([t["turn_index"] for t in parsed_last["turns"]], [26, 27, 28, 29, 30])
+
+        # Cap bytes so only a small prefix is read and warning is emitted
+        parsed_capped = sess_mod.parse_session_file(big_jsonl, harness="claude", max_turns=80, max_bytes=450)
+        self.assertLess(len(parsed_capped["turns"]), 10)
+        self.assertTrue(any("byte read cap" in w for w in parsed_capped["warnings"]))
+
+    def test_h7_secret_redaction_strict_project_isolation_and_all_projects_warning(self):
+        root, home, _, _, env = self.make_sandbox()
+        sess_mod = _load_session_module()
+
+        # 1. /Code/api MUST NOT match /Code/api-v2 or /Code/api-old
+        api_repo = root / "Code" / "api"
+        api_v2 = root / "Code" / "api-v2"
+        api_old = root / "Code" / "api-old"
+        for d in (api_repo, api_v2, api_old):
+            d.mkdir(parents=True)
+        subprocess.run(["git", "init", "--quiet", str(api_repo)], check=True)
+
+        self.assertTrue(sess_mod._encoded_dir_matches_project(str(api_repo).replace("/", "-"), api_repo))
+        self.assertFalse(sess_mod._encoded_dir_matches_project(str(api_v2).replace("/", "-"), api_repo))
+        self.assertFalse(sess_mod._encoded_dir_matches_project(str(api_old).replace("/", "-"), api_repo))
+
+        # 2. Session whose recorded cwd points at another project is excluded even inside matching dir
+        claude_api_dir = home / ".claude" / "projects" / str(api_repo).replace("/", "-")
+        claude_api_v2_dir = home / ".claude" / "projects" / str(api_v2).replace("/", "-")
+        claude_api_dir.mkdir(parents=True)
+        claude_api_v2_dir.mkdir(parents=True)
+
+        wrong_cwd_session = claude_api_dir / "wrong-cwd.jsonl"
+        wrong_cwd_session.write_text(
+            json.dumps(
+                {
+                    "type": "user",
+                    "cwd": str(api_v2),
+                    "message": {"role": "user", "content": "Always use tabs in api-v2."},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        v2_session = claude_api_v2_dir / "v2.jsonl"
+        v2_session.write_text(
+            json.dumps(
+                {
+                    "type": "user",
+                    "cwd": str(api_v2),
+                    "message": {"role": "user", "content": "Always use graphql in api-v2."},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # Matching session containing synthetic secrets of every pattern (assembled at runtime)
+        secret_samples = [
+            "sk-proj-" + "AbCdEfGhIjKlMnOpQrStUvWxYz123456",
+            "ghp_" + "1234567890abcdef1234567890abcdef1234",
+            "AKIA" + "IOSFODNN7EXAMPLE",
+            "-".join(["xoxb", "123456789012", "123456789012", "abcdefghijklmnop"]),
+            ".".join(
+                [
+                    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+                    "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+                    "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+                ]
+            ),
+            "SuperSecretPass123",
+            "MIIEowIBAAKCAQEAnFakeKeyBody123456",
+        ]
+        secret_session = claude_api_dir / "real-api.jsonl"
+        secret_session.write_text(
+            json.dumps(
+                {
+                    "type": "user",
+                    "cwd": str(api_repo),
+                    "sessionId": "api-sec-1",
+                    "message": {
+                        "role": "user",
+                        "content": (
+                            f"Always rotate keys like {secret_samples[0]} and {secret_samples[1]}.\n"
+                            f"Never hardcode {secret_samples[2]} or {secret_samples[3]} or {secret_samples[4]}.\n"
+                            f"Never commit password={secret_samples[5]} to git.\n"
+                            f"-----BEGIN RSA PRIVATE KEY-----\n{secret_samples[6]}\n-----END RSA PRIVATE KEY-----\n"
+                        ),
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # Discover for api_repo excludes wrong_cwd_session and v2_session
+        disc = self.run_session_cli(
+            "discover", "--project", str(api_repo), "--harness", "claude", "--format", "json", env=env
+        )
+        self.assertEqual(disc.returncode, 0, disc.stderr)
+        disc_data = json.loads(disc.stdout)
+        self.assertEqual([Path(s["path"]).name for s in disc_data["sessions"]], ["real-api.jsonl"])
+
+        # Read output must redact ALL secrets
+        read_proc = self.run_session_cli(
+            "read", "--project", str(api_repo), "--harness", "claude", "--format", "json", env=env
+        )
+        self.assertEqual(read_proc.returncode, 0, read_proc.stderr)
+        for secret in secret_samples:
+            self.assertNotIn(secret, read_proc.stdout)
+        self.assertIn("[REDACTED", read_proc.stdout)
+
+        # Suggest output (both candidate expectation and provenance snippet) must redact ALL secrets
+        suggest_proc = self.run_session_cli(
+            "suggest",
+            "--target", str(api_repo),
+            "--project", str(api_repo),
+            "--harness", "claude",
+            "--text", f"Never commit token={secret_samples[1]} or {secret_samples[0]} in code.",
+            "--format", "json",
+            env=env,
+        )
+        self.assertEqual(suggest_proc.returncode, 0, suggest_proc.stderr)
+        for secret in secret_samples:
+            self.assertNotIn(secret, suggest_proc.stdout)
+        self.assertIn("[REDACTED", suggest_proc.stdout)
+
+        # 3. --all-projects emits an explicit warning in both stderr and JSON warnings
+        all_proc = self.run_session_cli(
+            "discover", "--all-projects", "--harness", "claude", "--format", "json", env=env
+        )
+        self.assertEqual(all_proc.returncode, 0, all_proc.stderr)
+        self.assertIn("--all-projects", all_proc.stderr)
+        all_data = json.loads(all_proc.stdout)
+        self.assertTrue(any("--all-projects" in w for w in all_data["warnings"]))
 
 
 if __name__ == "__main__":

@@ -12,6 +12,11 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+try:
+    import tomllib
+except ImportError:  # pragma: no cover - Python < 3.11 fallback
+    tomllib = None  # type: ignore[assignment]
+
 
 EXPECTATIONS_FILENAME = "EXPECTATIONS.md"
 SUBJECT_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -74,9 +79,14 @@ IGNORED_WALK_DIRS = frozenset(
 )
 GENERIC_APP_NAMES = frozenset(
     {
+        "admin",
+        "analytics",
         "app",
         "apps",
         "api",
+        "audit",
+        "auth",
+        "cache",
         "cli",
         "code",
         "common",
@@ -86,27 +96,66 @@ GENERIC_APP_NAMES = frozenset(
         "db",
         "doc",
         "docs",
+        "email",
+        "emails",
+        "events",
+        "files",
+        "fixtures",
+        "forms",
+        "health",
+        "jobs",
         "lib",
         "libs",
+        "logging",
+        "logs",
         "main",
+        "media",
+        "metrics",
+        "middleware",
+        "migrations",
+        "models",
+        "monitoring",
+        "notifications",
+        "orders",
+        "permissions",
         "pkg",
         "pkgs",
+        "queues",
+        "reports",
         "root",
         "script",
         "scripts",
+        "search",
+        "security",
+        "serializers",
         "service",
         "services",
+        "settings",
         "shared",
+        "signals",
         "src",
+        "static",
+        "status",
+        "storage",
+        "tasks",
+        "telemetry",
+        "templates",
         "test",
+        "testing",
         "tests",
         "tool",
         "tools",
+        "tracing",
+        "urls",
+        "users",
         "util",
         "utils",
+        "views",
         "web",
+        "workers",
     }
 )
+REPO_CONFIG_FILENAME = ".expectations.toml"
 PATH_MENTION_RE = re.compile(r"`?([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+/?)`?")
 
 FILE_HEADER = """# Expectations
@@ -222,6 +271,49 @@ def atomic_write_text(path: Path, content: str) -> None:
         raise
 
 
+def _read_text_utf8(path: Path) -> str:
+    """Read UTF-8 text, transparently stripping a UTF-8 BOM if present."""
+    return path.read_text(encoding="utf-8-sig")
+
+
+def load_repo_generic_app_names(repo_root: Path) -> frozenset[str]:
+    """Load optional per-repo generic app names from <repo_root>/.expectations.toml."""
+    config_path = repo_root / REPO_CONFIG_FILENAME
+    if not config_path.is_file():
+        return frozenset()
+    try:
+        raw_text = _read_text_utf8(config_path)
+    except OSError:
+        return frozenset()
+
+    names: set[str] = set()
+    if tomllib is not None:
+        try:
+            data = tomllib.loads(raw_text)
+        except Exception:
+            return frozenset()
+        candidates: list[Any] = []
+        if isinstance(data.get("generic_app_names"), list):
+            candidates.extend(data["generic_app_names"])
+        for section in ("scoping", "expectations"):
+            sec = data.get(section)
+            if isinstance(sec, dict) and isinstance(sec.get("generic_app_names"), list):
+                candidates.extend(sec["generic_app_names"])
+        for item in candidates:
+            if isinstance(item, str) and item.strip():
+                names.add(item.strip().lower())
+        return frozenset(names)
+
+    # Minimal fallback for Python < 3.11 without tomllib
+    match = re.search(r"generic_app_names\s*=\s*\[([^\]]*)\]", raw_text, re.DOTALL)
+    if match:
+        for item in re.findall(r"""["']([^"']+)["']""", match.group(1)):
+            cleaned = item.strip().lower()
+            if cleaned:
+                names.add(cleaned)
+    return frozenset(names)
+
+
 def validate_category(category: str) -> str:
     """Return a non-empty category title safe for a Markdown heading."""
     category = category.strip()
@@ -232,6 +324,8 @@ def validate_category(category: str) -> str:
 
 def parse_expectations(content: str) -> dict[str, tuple[str, str]]:
     """Return active expectations and fail closed on malformed syntax or duplicates."""
+    if content.startswith("\ufeff"):
+        content = content.lstrip("\ufeff")
     expectations: dict[str, tuple[str, str]] = {}
     category = "General"
     seen_title = False
@@ -262,7 +356,10 @@ def parse_expectations(content: str) -> dict[str, tuple[str, str]]:
                 raise ValueError(f"Malformed expectation on line {line_number}")
             subject, value = rule.split("`:", 1)
         else:
-            raise ValueError(f"Malformed expectation on line {line_number}")
+            raise ValueError(
+                f"Malformed expectation on line {line_number}: "
+                "unexpected non-rule text (expected '- `subject`: rule' or '## Category')"
+            )
 
         subject = subject.strip()
         value = value.strip()
@@ -410,10 +507,16 @@ def discover_app_boundaries(repo_root: Path) -> list[dict[str, Any]]:
     return [boundaries_by_scope[key] for key in sorted(boundaries_by_scope)]
 
 
-def _boundary_name_matches_text(boundary_name: str, text: str) -> bool:
+def _boundary_name_matches_text(
+    boundary_name: str,
+    text: str,
+    extra_generic_names: frozenset[str] | None = None,
+) -> bool:
     """Return True if a non-generic boundary name appears as a word/token in text."""
     lowered_name = boundary_name.lower()
     if len(lowered_name) < 3 or lowered_name in GENERIC_APP_NAMES:
+        return False
+    if extra_generic_names and lowered_name in extra_generic_names:
         return False
     variants = {lowered_name}
     if "_" in lowered_name:
@@ -452,10 +555,14 @@ def match_app_boundaries_in_text(
     text: str,
     repo_root: Path,
     boundaries: list[dict[str, Any]],
+    extra_generic_names: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return app boundaries referenced in text (by relative path or app name)."""
+    """Return app boundaries referenced in text (path matches are high confidence, name matches low)."""
     if not text or not boundaries:
         return []
+
+    if extra_generic_names is None:
+        extra_generic_names = load_repo_generic_app_names(repo_root)
 
     boundaries_by_scope = {b["scope"]: b for b in boundaries}
     matched: dict[str, dict[str, Any]] = {}
@@ -473,16 +580,22 @@ def match_app_boundaries_in_text(
         cand_dir = candidate if candidate.is_dir() else candidate.parent
         nearest = _nearest_boundary_for_dir(cand_dir, repo_root, boundaries_by_scope)
         if nearest is not None:
-            matched[nearest["scope"]] = {**nearest, "match_kind": "path", "matched_token": raw_rel}
+            matched[nearest["scope"]] = {
+                **nearest,
+                "match_kind": "path",
+                "confidence": "high",
+                "matched_token": raw_rel,
+            }
 
-    # 2. App/package name mentions
+    # 2. App/package name mentions (low confidence)
     for boundary in boundaries:
         if boundary["scope"] in matched:
             continue
-        if _boundary_name_matches_text(boundary["name"], text):
+        if _boundary_name_matches_text(boundary["name"], text, extra_generic_names=extra_generic_names):
             matched[boundary["scope"]] = {
                 **boundary,
                 "match_kind": "name",
+                "confidence": "low",
                 "matched_token": boundary["name"],
             }
 
@@ -495,22 +608,31 @@ def recommend_placement(
     subject: str | None = None,
     root: Path | None = None,
     global_file: Path | None = None,
+    boundaries: list[dict[str, Any]] | None = None,
+    extra_generic_names: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Recommend the tightest owning app/project directory for an expectation.
 
-    Never defaults to repo root when the target or context belongs to a specific app.
+    Never redirects away from an app boundary the target already belongs to.
+    Only redirects on text matches when targeting the repository root or a container directory.
     """
     resolved_target = target.expanduser().resolve()
     if not resolved_target.exists():
         raise ValueError(f"Target path does not exist: {resolved_target}")
     target_dir = resolved_target if resolved_target.is_dir() else resolved_target.parent
     repo_root = resolve_repository_root(target_dir, root)
-    boundaries = discover_app_boundaries(repo_root)
+    if boundaries is None:
+        boundaries = discover_app_boundaries(repo_root)
     boundaries_by_scope = {b["scope"]: b for b in boundaries}
     global_path = get_global_expectations_path(global_file)
 
     combined_text = " ".join(part for part in (subject, text) if part).strip()
-    text_matches = match_app_boundaries_in_text(combined_text, repo_root, boundaries)
+    text_matches = match_app_boundaries_in_text(
+        combined_text,
+        repo_root,
+        boundaries,
+        extra_generic_names=extra_generic_names,
+    )
     target_boundary = _nearest_boundary_for_dir(target_dir, repo_root, boundaries_by_scope)
     target_rel = target_dir.relative_to(repo_root).as_posix() or "."
     is_target_root_or_container = target_rel == "." or target_rel in APP_CONTAINER_DIRS
@@ -521,41 +643,12 @@ def recommend_placement(
     root_dump_prevented = False
     ambiguous_apps: list[str] = []
     warning: str | None = None
+    confidence = "none"
 
-    if len(text_matches) == 1:
-        matched_boundary = text_matches[0]
-        if is_target_root_or_container or (
-            target_boundary is not None and target_boundary["scope"] != matched_boundary["scope"]
-        ):
-            recommended_scope = matched_boundary["scope"]
-            recommended_path = Path(matched_boundary["path"])
-            root_dump_prevented = is_target_root_or_container
-            reason = (
-                f"Context references app '{matched_boundary['name']}' "
-                f"({matched_boundary['match_kind']} match '{matched_boundary['matched_token']}'); "
-                f"placed in nearest owning app directory '{recommended_scope}' instead of '{target_rel}'."
-            )
-        elif target_boundary is not None:
-            if (target_dir / EXPECTATIONS_FILENAME).exists() and target_dir != Path(target_boundary["path"]):
-                recommended_scope = target_rel
-                recommended_path = target_dir
-                reason = f"Target directory '{target_rel}' already has its own EXPECTATIONS.md."
-            else:
-                recommended_scope = target_boundary["scope"]
-                recommended_path = Path(target_boundary["path"])
-                reason = f"Nearest owning app boundary for '{target_rel}' is '{recommended_scope}'."
-    elif len(text_matches) > 1:
-        ambiguous_apps = [b["scope"] for b in text_matches]
-        if target_boundary is not None:
-            recommended_scope = target_boundary["scope"]
-            recommended_path = Path(target_boundary["path"])
-        warning = (
-            "Context references multiple apps ("
-            + ", ".join(ambiguous_apps)
-            + "). Split into separate app-scoped expectations rather than dumping at root."
-        )
-        reason = "Multiple app boundaries matched; requires splitting or explicit scope choice."
-    elif target_boundary is not None:
+    if target_boundary is not None:
+        # Target already belongs to an app boundary: never redirect away from it on
+        # mentions of other apps (those are cross-app dependencies, not misplacement).
+        confidence = "high"
         if (target_dir / EXPECTATIONS_FILENAME).exists() and target_dir != Path(target_boundary["path"]):
             recommended_scope = target_rel
             recommended_path = target_dir
@@ -564,6 +657,34 @@ def recommend_placement(
             recommended_scope = target_boundary["scope"]
             recommended_path = Path(target_boundary["path"])
             reason = f"Nearest owning app boundary for '{target_rel}' is '{recommended_scope}'."
+    elif is_target_root_or_container and len(text_matches) == 1:
+        matched_boundary = text_matches[0]
+        recommended_scope = matched_boundary["scope"]
+        recommended_path = Path(matched_boundary["path"])
+        root_dump_prevented = True
+        confidence = matched_boundary.get("confidence", "low")
+        reason = (
+            f"Context references app '{matched_boundary['name']}' "
+            f"({matched_boundary['match_kind']} match '{matched_boundary['matched_token']}', "
+            f"confidence: {confidence}); "
+            f"placed in nearest owning app directory '{recommended_scope}' instead of '{target_rel}'."
+        )
+        if confidence == "low":
+            warning = (
+                f"Low-confidence name-only match for app '{matched_boundary['name']}' "
+                f"('{recommended_scope}'). If this rule is intentionally repo-wide, pass "
+                "--scope-confirmed or --allow-root."
+            )
+    elif is_target_root_or_container and len(text_matches) > 1:
+        ambiguous_apps = [b["scope"] for b in text_matches]
+        confidence = "high" if any(b.get("confidence") == "high" for b in text_matches) else "low"
+        warning = (
+            "Context references multiple apps ("
+            + ", ".join(ambiguous_apps)
+            + "). Split into separate app-scoped expectations rather than dumping at root, "
+            "or pass --scope-confirmed / --allow-root if intentionally repo-wide."
+        )
+        reason = "Multiple app boundaries matched; requires splitting or explicit scope choice."
     elif is_target_root_or_container and boundaries:
         warning = (
             f"Multi-app repository detected ({len(boundaries)} app boundaries). "
@@ -592,6 +713,7 @@ def recommend_placement(
         "recommended_path": str(recommended_path),
         "recommended_file": recommended_file,
         "reason": reason,
+        "confidence": confidence,
         "root_dump_prevented": root_dump_prevented,
         "is_multi_app_repo": bool(boundaries),
         "app_count": len(boundaries),
@@ -637,6 +759,8 @@ def initialize(
     global_file: Path | None = None,
     auto_scope: bool = False,
     strict_scope: bool = False,
+    scope_confirmed: bool = False,
+    allow_root: bool = False,
 ) -> Path:
     """Validate first, then atomically create or surgically update EXPECTATIONS.md."""
     if (subject is None) != (expectation is None):
@@ -646,7 +770,7 @@ def initialize(
 
     if is_global:
         expectations_file = get_global_expectations_path(global_file)
-        content = expectations_file.read_text(encoding="utf-8") if expectations_file.exists() else FILE_HEADER
+        content = _read_text_utf8(expectations_file) if expectations_file.exists() else FILE_HEADER
         parse_expectations(content)
         if subject is not None and expectation is not None:
             content = update_expectation(content, subject, expectation, category)
@@ -664,7 +788,8 @@ def initialize(
 
     resolve_repository_root(resolved_target, root)
 
-    if auto_scope or strict_scope:
+    bypass_strict = scope_confirmed or allow_root
+    if auto_scope or (strict_scope and not bypass_strict):
         placement = recommend_placement(
             resolved_target,
             text=expectation,
@@ -672,22 +797,24 @@ def initialize(
             root=root,
             global_file=global_file,
         )
-        if strict_scope and placement["root_dump_prevented"]:
+        if strict_scope and not bypass_strict and placement["root_dump_prevented"]:
             raise ValueError(
                 f"Refusing to dump app-specific expectation at '{placement['target_scope']}'; "
-                f"use owning app directory '{placement['recommended_scope']}' instead."
+                f"use owning app directory '{placement['recommended_scope']}' instead "
+                "(or pass --scope-confirmed / --allow-root if intentionally repo-wide)."
             )
-        if strict_scope and placement["ambiguous_apps"]:
+        if strict_scope and not bypass_strict and placement["ambiguous_apps"]:
             raise ValueError(
                 "Refusing to write rule referencing multiple apps ("
                 + ", ".join(placement["ambiguous_apps"])
-                + ") into a single scope; split into app-scoped files."
+                + ") into a single scope; split into app-scoped files "
+                "(or pass --scope-confirmed / --allow-root if intentionally repo-wide)."
             )
         if auto_scope:
             resolved_target = Path(placement["recommended_path"])
 
     expectations_file = resolved_target / EXPECTATIONS_FILENAME
-    content = expectations_file.read_text(encoding="utf-8") if expectations_file.exists() else FILE_HEADER
+    content = _read_text_utf8(expectations_file) if expectations_file.exists() else FILE_HEADER
     parse_expectations(content)
     if subject is not None and expectation is not None:
         content = update_expectation(content, subject, expectation, category)
@@ -726,7 +853,7 @@ def resolve_expectations(
         seen_files.add(resolved_file)
         sources.append(source_label)
         try:
-            parsed = parse_expectations(exp_file.read_text(encoding="utf-8"))
+            parsed = parse_expectations(_read_text_utf8(exp_file))
         except (OSError, ValueError) as error:
             raise ValueError(f"{source_label}: {error}") from error
 
@@ -845,7 +972,7 @@ def validate_tree(
     errors: list[str] = []
     for exp_file in files:
         try:
-            parse_expectations(exp_file.read_text(encoding="utf-8"))
+            parse_expectations(_read_text_utf8(exp_file))
         except (OSError, ValueError) as error:
             if include_global and exp_file.resolve() == global_path.resolve():
                 label = f"global ({global_path})"
@@ -883,7 +1010,7 @@ def remove_subject(
 
     if not expectations_file.exists():
         raise ValueError(f"Expectations file does not exist: {expectations_file}")
-    content = expectations_file.read_text(encoding="utf-8")
+    content = _read_text_utf8(expectations_file)
     updated, remaining = remove_expectation_from_content(content, subject)
     if remaining == 0 and prune_empty:
         expectations_file.unlink()
@@ -897,7 +1024,10 @@ def list_expectations(
     root: Path | None = None,
     global_file: Path | None = None,
 ) -> dict[str, Any]:
-    """List all EXPECTATIONS.md files and rule counts under target (and global status)."""
+    """List all EXPECTATIONS.md files and rule counts under target (and global status).
+
+    Collects per-file parse errors instead of aborting on the first malformed file.
+    """
     resolved_target = target.expanduser().resolve()
     if not resolved_target.is_dir():
         raise ValueError(f"Target directory does not exist: {resolved_target}")
@@ -905,14 +1035,23 @@ def list_expectations(
     files = iter_expectations_files(resolved_target)
 
     entries: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
     total_rules = 0
     for exp_file in files:
         rel_path = exp_file.relative_to(repo_root).as_posix()
         rel_scope = exp_file.parent.relative_to(repo_root).as_posix() or "."
         try:
-            parsed = parse_expectations(exp_file.read_text(encoding="utf-8"))
+            parsed = parse_expectations(_read_text_utf8(exp_file))
         except (OSError, ValueError) as error:
-            raise ValueError(f"{rel_path}: {error}") from error
+            errors.append(
+                {
+                    "scope": rel_scope,
+                    "file": rel_path,
+                    "path": str(exp_file),
+                    "error": str(error),
+                }
+            )
+            continue
         rule_count = len(parsed)
         total_rules += rule_count
         entries.append(
@@ -936,18 +1075,27 @@ def list_expectations(
         "subjects": [],
     }
     if global_path.is_file():
+        global_entry["exists"] = True
         try:
-            g_parsed = parse_expectations(global_path.read_text(encoding="utf-8"))
+            g_parsed = parse_expectations(_read_text_utf8(global_path))
         except (OSError, ValueError) as error:
-            raise ValueError(f"global ({global_path}): {error}") from error
-        global_entry.update(
-            {
-                "exists": True,
-                "rule_count": len(g_parsed),
-                "categories": sorted({cat for cat, _ in g_parsed.values()}, key=str.casefold),
-                "subjects": sorted(g_parsed.keys()),
-            }
-        )
+            global_entry["error"] = str(error)
+            errors.append(
+                {
+                    "scope": "global",
+                    "file": f"global ({global_path})",
+                    "path": str(global_path),
+                    "error": str(error),
+                }
+            )
+        else:
+            global_entry.update(
+                {
+                    "rule_count": len(g_parsed),
+                    "categories": sorted({cat for cat, _ in g_parsed.values()}, key=str.casefold),
+                    "subjects": sorted(g_parsed.keys()),
+                }
+            )
 
     return {
         "repo_root": str(repo_root),
@@ -956,6 +1104,7 @@ def list_expectations(
         "file_count": len(entries),
         "total_rules": total_rules,
         "files": entries,
+        "errors": errors,
     }
 
 
@@ -973,7 +1122,7 @@ def build_startup_index(
 
     listing = list_expectations(repo_root, root=root, global_file=global_file)
     boundaries = discover_app_boundaries(repo_root)
-    audit = audit_expectations(repo_root, root=root, global_file=global_file)
+    audit = audit_expectations(repo_root, root=root, global_file=global_file, boundaries=boundaries)
 
     return {
         "repo_root": str(repo_root),
@@ -982,6 +1131,7 @@ def build_startup_index(
         "total_rules": listing["total_rules"],
         "total_rules_including_global": listing["total_rules"] + listing["global"]["rule_count"],
         "files": listing["files"],
+        "errors": listing["errors"],
         "app_boundaries": boundaries,
         "app_count": len(boundaries),
         "health": {
@@ -989,6 +1139,7 @@ def build_startup_index(
             "mixed_app_file_count": len(audit["mixed_app_files"]),
             "redundant_rule_count": len(audit["redundant_rules"]),
             "empty_file_count": len(audit["empty_files"]),
+            "parse_error_count": len(listing["errors"]),
         },
     }
 
@@ -996,18 +1147,22 @@ def build_startup_index(
 def format_startup_index_markdown(index_data: dict[str, Any]) -> str:
     """Render the one-time startup index cleanly in Markdown."""
     global_info = index_data["global"]
+    if global_info.get("error"):
+        global_desc = f"(parse error: {global_info['error']})"
+    elif global_info["exists"]:
+        global_desc = (
+            f"({global_info['rule_count']} rule(s); subjects: "
+            + (", ".join(f"`{s}`" for s in global_info["subjects"]) or "none")
+            + ")"
+        )
+    else:
+        global_desc = "(not created yet)"
+
     lines = [
         "# Expectations Startup Index",
         "",
         f"- Repository root: `{index_data['repo_root']}`",
-        f"- Global file: `{global_info['path']}` "
-        + (
-            f"({global_info['rule_count']} rule(s); subjects: "
-            + (", ".join(f"`{s}`" for s in global_info["subjects"]) or "none")
-            + ")"
-            if global_info["exists"]
-            else "(not created yet)"
-        ),
+        f"- Global file: `{global_info['path']}` {global_desc}",
         f"- Project EXPECTATIONS.md files: {index_data['file_count']} ({index_data['total_rules']} rule(s))",
         f"- Detected app/package boundaries: {index_data['app_count']}",
         "",
@@ -1026,6 +1181,11 @@ def format_startup_index_markdown(index_data: dict[str, Any]) -> str:
                 f"categories: {cats}; subjects: {subjs})"
             )
 
+    if index_data.get("errors"):
+        lines.extend(["", "## Parse Errors", ""])
+        for err in index_data["errors"]:
+            lines.append(f"- `{err['file']}`: {err['error']}")
+
     if index_data["app_boundaries"]:
         lines.extend(["", "## Detected App / Package Boundaries", ""])
         for boundary in index_data["app_boundaries"]:
@@ -1040,6 +1200,7 @@ def format_startup_index_markdown(index_data: dict[str, Any]) -> str:
         + health["mixed_app_file_count"]
         + health["redundant_rule_count"]
         + health["empty_file_count"]
+        + health.get("parse_error_count", 0)
     )
     if issues > 0:
         lines.extend(
@@ -1051,6 +1212,7 @@ def format_startup_index_markdown(index_data: dict[str, Any]) -> str:
                 f"- Mixed-app files detected: {health['mixed_app_file_count']}",
                 f"- Redundant child rules detected: {health['redundant_rule_count']}",
                 f"- Empty EXPECTATIONS.md files: {health['empty_file_count']}",
+                f"- Malformed EXPECTATIONS.md files: {health.get('parse_error_count', 0)}",
                 "- Run `audit` for details and `relocate` to split/move misplaced rules.",
             ]
         )
@@ -1062,27 +1224,42 @@ def audit_expectations(
     target: Path,
     root: Path | None = None,
     global_file: Path | None = None,
+    boundaries: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Audit all EXPECTATIONS.md files for misplaced app rules, mixed-app files, duplicates, and empty files."""
+    """Audit all EXPECTATIONS.md files for misplaced app rules, mixed-app files, duplicates, and empty files.
+
+    Collects per-file parse errors instead of aborting on the first malformed file.
+    """
     resolved_target = target.expanduser().resolve()
     if not resolved_target.exists():
         raise ValueError(f"Target path does not exist: {resolved_target}")
     target_dir = resolved_target if resolved_target.is_dir() else resolved_target.parent
     repo_root = resolve_repository_root(target_dir, root)
 
-    boundaries = discover_app_boundaries(repo_root)
+    if boundaries is None:
+        boundaries = discover_app_boundaries(repo_root)
     boundaries_by_scope = {b["scope"]: b for b in boundaries}
+    extra_generic_names = load_repo_generic_app_names(repo_root)
     files = iter_expectations_files(repo_root)
 
     parsed_by_scope: dict[str, dict[str, tuple[str, str]]] = {}
     file_by_scope: dict[str, Path] = {}
+    errors: list[dict[str, str]] = []
     for exp_file in files:
         rel_path = exp_file.relative_to(repo_root).as_posix()
         rel_scope = exp_file.parent.relative_to(repo_root).as_posix() or "."
         try:
-            parsed_by_scope[rel_scope] = parse_expectations(exp_file.read_text(encoding="utf-8"))
+            parsed_by_scope[rel_scope] = parse_expectations(_read_text_utf8(exp_file))
         except (OSError, ValueError) as error:
-            raise ValueError(f"{rel_path}: {error}") from error
+            errors.append(
+                {
+                    "scope": rel_scope,
+                    "file": rel_path,
+                    "path": str(exp_file),
+                    "error": str(error),
+                }
+            )
+            continue
         file_by_scope[rel_scope] = exp_file
 
     misplaced_rules: list[dict[str, Any]] = []
@@ -1107,11 +1284,17 @@ def audit_expectations(
 
         for subject, (category, value) in sorted(parsed.items()):
             combined = f"{subject} {category} {value}"
-            matched = match_app_boundaries_in_text(combined, repo_root, boundaries)
+            matched = match_app_boundaries_in_text(
+                combined,
+                repo_root,
+                boundaries,
+                extra_generic_names=extra_generic_names,
+            )
 
             if is_root_or_container and matched:
                 if len(matched) == 1:
                     dest = matched[0]["scope"]
+                    confidence = matched[0].get("confidence", "low")
                     targets_in_this_file.setdefault(dest, []).append(subject)
                     misplaced_rules.append(
                         {
@@ -1122,15 +1305,18 @@ def audit_expectations(
                             "expectation": value,
                             "recommended_scope": dest,
                             "recommended_file": f"{dest}/{EXPECTATIONS_FILENAME}",
+                            "confidence": confidence,
                             "reason": (
                                 f"App-specific rule for '{matched[0]['name']}' "
-                                f"({matched[0]['match_kind']} match '{matched[0]['matched_token']}') "
+                                f"({matched[0]['match_kind']} match '{matched[0]['matched_token']}', "
+                                f"confidence: {confidence}) "
                                 f"found in '{rel_file}'."
                             ),
                         }
                     )
                 else:
                     dests = [b["scope"] for b in matched]
+                    confidence = "high" if any(b.get("confidence") == "high" for b in matched) else "low"
                     for d in dests:
                         targets_in_this_file.setdefault(d, []).append(subject)
                     misplaced_rules.append(
@@ -1142,6 +1328,7 @@ def audit_expectations(
                             "expectation": value,
                             "recommended_scope": None,
                             "candidate_scopes": dests,
+                            "confidence": confidence,
                             "reason": (
                                 f"Rule in '{rel_file}' mentions multiple apps "
                                 f"({', '.join(dests)}); split per app."
@@ -1149,10 +1336,17 @@ def audit_expectations(
                         }
                     )
             elif owning_boundary is not None and matched:
-                other_matches = [b for b in matched if b["scope"] != owning_boundary["scope"]]
+                # Inside an app's own file, name-only mentions of another app are treated
+                # as cross-app dependencies, not misplacement. Only high-confidence path
+                # matches exclusively targeting another app are flagged.
+                other_path_matches = [
+                    b
+                    for b in matched
+                    if b["scope"] != owning_boundary["scope"] and b.get("match_kind") == "path"
+                ]
                 own_matched = any(b["scope"] == owning_boundary["scope"] for b in matched)
-                if other_matches and not own_matched and len(other_matches) == 1:
-                    dest = other_matches[0]["scope"]
+                if other_path_matches and not own_matched and len(other_path_matches) == 1:
+                    dest = other_path_matches[0]["scope"]
                     targets_in_this_file.setdefault(dest, []).append(subject)
                     misplaced_rules.append(
                         {
@@ -1163,8 +1357,10 @@ def audit_expectations(
                             "expectation": value,
                             "recommended_scope": dest,
                             "recommended_file": f"{dest}/{EXPECTATIONS_FILENAME}",
+                            "confidence": "high",
                             "reason": (
-                                f"Rule for '{other_matches[0]['name']}' found inside "
+                                f"Rule referencing path '{other_path_matches[0]['matched_token']}' "
+                                f"in '{other_path_matches[0]['name']}' found inside "
                                 f"sibling/unrelated app '{owning_boundary['scope']}'."
                             ),
                         }
@@ -1214,9 +1410,17 @@ def audit_expectations(
     global_path = get_global_expectations_path(global_file)
     if global_path.is_file():
         try:
-            g_parsed = parse_expectations(global_path.read_text(encoding="utf-8"))
+            g_parsed = parse_expectations(_read_text_utf8(global_path))
         except (OSError, ValueError) as error:
-            raise ValueError(f"global ({global_path}): {error}") from error
+            errors.append(
+                {
+                    "scope": "global",
+                    "file": f"global ({global_path})",
+                    "path": str(global_path),
+                    "error": str(error),
+                }
+            )
+            g_parsed = {}
         for subject, (category, value) in sorted(g_parsed.items()):
             for match in PATH_MENTION_RE.finditer(f"{subject} {category} {value}"):
                 raw_rel = match.group(1).rstrip("/")
@@ -1244,6 +1448,7 @@ def audit_expectations(
                                 if dest == "."
                                 else f"{dest}/{EXPECTATIONS_FILENAME}"
                             ),
+                            "confidence": "high",
                             "reason": (
                                 f"Global rule references repo path '{raw_rel}'; "
                                 f"consider relocating to '{dest}'."
@@ -1260,7 +1465,8 @@ def audit_expectations(
         "mixed_app_files": mixed_app_files,
         "redundant_rules": redundant_rules,
         "empty_files": empty_files,
-        "clean": not (misplaced_rules or mixed_app_files or redundant_rules or empty_files),
+        "errors": errors,
+        "clean": not (misplaced_rules or mixed_app_files or redundant_rules or empty_files or errors),
     }
 
 
@@ -1276,6 +1482,11 @@ def format_audit_markdown(report: dict[str, Any]) -> str:
     if report["clean"]:
         lines.extend(["", "No misplaced, mixed-app, redundant, or empty expectations detected."])
         return "\n".join(lines) + "\n"
+
+    if report.get("errors"):
+        lines.extend(["", "## Parse Errors", ""])
+        for err in report["errors"]:
+            lines.append(f"- `{err['file']}`: {err['error']}")
 
     if report["mixed_app_files"]:
         lines.extend(["", "## Mixed-App Files (Split Recommended)", ""])
@@ -1342,11 +1553,14 @@ def relocate_expectations(
     root: Path | None = None,
     global_file: Path | None = None,
     prune_empty_source: bool = True,
+    overwrite: bool = False,
 ) -> dict[str, Any]:
     """Atomically relocate one or more subjects from source EXPECTATIONS.md to target directory/directories.
 
-    Validates source and ALL target files before performing any write. Writes targets first
-    so no rule is ever lost on failure, then updates or cleanly removes an empty source file.
+    Validates source and ALL target files before performing any write. Refuses to overwrite
+    a destination subject that already exists with a different value unless overwrite=True.
+    Writes targets first so no rule is ever lost on failure, then updates or cleanly removes
+    an empty source file.
     """
     if not moves:
         raise ValueError("At least one subject move must be specified")
@@ -1367,11 +1581,13 @@ def relocate_expectations(
     if not source_file.exists():
         raise ValueError(f"Source expectations file does not exist: {source_file}")
 
-    source_rules = parse_expectations(source_file.read_text(encoding="utf-8"))
+    source_rules = parse_expectations(_read_text_utf8(source_file))
 
     # Group moves by resolved target file and validate everything upfront
     target_files: dict[Path, tuple[str, dict[str, tuple[str, str]]]] = {}
     moved_records: list[dict[str, str]] = []
+    collisions: list[dict[str, Any]] = []
+    blocking_collisions: list[dict[str, Any]] = []
 
     for subject, dest_ref in moves.items():
         if not SUBJECT_PATTERN.fullmatch(subject):
@@ -1384,13 +1600,31 @@ def relocate_expectations(
             raise ValueError(f"Source and target are the same file for subject '{subject}': {source_file}")
 
         if dest_file not in target_files:
-            dest_content = dest_file.read_text(encoding="utf-8") if dest_file.exists() else FILE_HEADER
+            dest_content = _read_text_utf8(dest_file) if dest_file.exists() else FILE_HEADER
             dest_rules = parse_expectations(dest_content)
             target_files[dest_file] = (dest_label, dest_rules)
 
         orig_cat, orig_val = source_rules[subject]
         new_cat = validate_category(category) if category is not None else orig_cat
-        target_files[dest_file][1][subject] = (new_cat, orig_val)
+        dest_rules = target_files[dest_file][1]
+
+        if subject in dest_rules:
+            existing_val = dest_rules[subject][1]
+            same_value = existing_val.strip() == orig_val.strip()
+            collision = {
+                "subject": subject,
+                "destination_scope": dest_label,
+                "destination_file": str(dest_file),
+                "existing_expectation": existing_val,
+                "incoming_expectation": orig_val,
+                "same_value": same_value,
+                "overwritten": bool(overwrite or same_value),
+            }
+            collisions.append(collision)
+            if not same_value and not overwrite:
+                blocking_collisions.append(collision)
+
+        dest_rules[subject] = (new_cat, orig_val)
         moved_records.append(
             {
                 "subject": subject,
@@ -1401,6 +1635,42 @@ def relocate_expectations(
                 "to_file": str(dest_file),
             }
         )
+
+    if blocking_collisions:
+        details = "; ".join(
+            f"'{c['subject']}' in '{c['destination_scope']}' "
+            f"(existing: {c['existing_expectation']!r}, incoming: {c['incoming_expectation']!r})"
+            for c in blocking_collisions
+        )
+        raise ValueError(
+            "Refusing to overwrite existing destination subject(s) with different values: "
+            f"{details}. Pass --overwrite to replace."
+        )
+
+    # Compute inheritance impact when moving rules down from root or a container directory
+    inheritance_impact: list[dict[str, Any]] = []
+    if repo_root is not None and (source_label == "." or source_label in APP_CONTAINER_DIRS):
+        boundaries = discover_app_boundaries(repo_root)
+        prefix = "" if source_label == "." else f"{source_label}/"
+        for record in moved_records:
+            dest_scope = record["to"]
+            if dest_scope in (".", "global") or dest_scope in APP_CONTAINER_DIRS:
+                continue
+            affected = [
+                b["scope"]
+                for b in boundaries
+                if (not prefix or b["scope"].startswith(prefix))
+                and b["scope"] != dest_scope
+            ]
+            if affected:
+                inheritance_impact.append(
+                    {
+                        "subject": record["subject"],
+                        "from": source_label,
+                        "to": dest_scope,
+                        "scopes_losing_inheritance": affected,
+                    }
+                )
 
     # Phase 1: Write all target files atomically first (never lose a rule if a target write fails)
     updated_targets: list[dict[str, Any]] = []
@@ -1433,6 +1703,8 @@ def relocate_expectations(
         "source_removed": source_removed,
         "moved": moved_records,
         "targets": updated_targets,
+        "collisions": collisions,
+        "inheritance_impact": inheritance_impact,
     }
 
 
@@ -1451,6 +1723,22 @@ def format_relocate_markdown(result: dict[str, Any]) -> str:
         lines.append(
             f"- `{item['subject']}` (`## {item['category']}`) -> `{item['to']}` (`{item['to_file']}`)"
         )
+    if result.get("collisions"):
+        lines.extend(["", "## Collisions Handled", ""])
+        for col in result["collisions"]:
+            action = "kept identical value" if col["same_value"] else "overwritten"
+            lines.append(
+                f"- `{col['subject']}` in `{col['destination_scope']}` ({action}; "
+                f"previous: `{col['existing_expectation']}`)"
+            )
+    if result.get("inheritance_impact"):
+        lines.extend(["", "## Inheritance Impact", ""])
+        for imp in result["inheritance_impact"]:
+            scopes = ", ".join(f"`{s}`" for s in imp["scopes_losing_inheritance"])
+            lines.append(
+                f"- `{imp['subject']}` moved from `{imp['from']}` to `{imp['to']}`; "
+                f"scopes no longer inheriting it: {scopes}"
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -1484,6 +1772,16 @@ def build_default_parser() -> argparse.ArgumentParser:
         "--strict-scope",
         action="store_true",
         help="Fail closed if an app-specific expectation is targeted at the repository root.",
+    )
+    parser.add_argument(
+        "--scope-confirmed",
+        action="store_true",
+        help="Confirm the target scope and bypass --strict-scope refusals for intentionally repo-wide rules.",
+    )
+    parser.add_argument(
+        "--allow-root",
+        action="store_true",
+        help="Allow writing to repository root under --strict-scope (alias for --scope-confirmed).",
     )
     parser.add_argument(
         "--root",
@@ -1582,6 +1880,11 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
         "--keep-empty-source",
         action="store_true",
         help="Keep the source EXPECTATIONS.md header even if 0 rules remain (default removes empty source).",
+    )
+    relocate_parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Overwrite an existing subject in the destination file even if its value differs.",
     )
     relocate_parser.add_argument(
         "--format",
@@ -1727,6 +2030,7 @@ def run_subcommand(argv: list[str]) -> int:
                 root=root_path,
                 global_file=global_path,
                 prune_empty_source=not args.keep_empty_source,
+                overwrite=args.overwrite,
             )
             if args.format == "json":
                 print(json.dumps(result, indent=2))
@@ -1785,12 +2089,14 @@ def run_subcommand(argv: list[str]) -> int:
                 g_count = summary["global"]["rule_count"]
                 g_noun = "rule" if g_count == 1 else "rules"
                 print(f"global: {summary['global']['path']} ({g_count} {g_noun})")
-            if not summary["files"]:
+            if not summary["files"] and not summary.get("errors"):
                 print(f"No EXPECTATIONS.md files found under {summary['target']}.")
                 return 0
             for entry in summary["files"]:
                 noun = "rule" if entry["rule_count"] == 1 else "rules"
                 print(f"{entry['file']} ({entry['rule_count']} {noun})")
+            for err in summary.get("errors", []):
+                print(f"ERROR {err['file']}: {err['error']}")
             print(
                 f"Total: {summary['file_count']} file(s), {summary['total_rules']} rule(s)"
             )
@@ -1827,6 +2133,8 @@ def run(arguments: list[str] | None = None) -> int:
             global_file=global_path,
             auto_scope=args.auto_scope,
             strict_scope=args.strict_scope,
+            scope_confirmed=args.scope_confirmed,
+            allow_root=args.allow_root,
         )
     except (OSError, ValueError) as error:
         print(f"Error: {error}", file=sys.stderr)

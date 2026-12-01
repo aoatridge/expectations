@@ -913,15 +913,111 @@ def self_validate_payload(source_root: Path) -> tuple[str, Path, Path]:
     return version, ctl_file, skill_dir
 
 
+def _stage_via_http(
+    raw_base_url: str,
+    source_meta: dict[str, Any],
+    staging_parent: Path,
+) -> tuple[Path, dict[str, str | None], str | None]:
+    """Fetch the remote payload files directly over HTTP from raw_base_url."""
+    staged_remote = staging_parent / "remote"
+    base = str(raw_base_url).rstrip("/")
+    for rel_path in REMOTE_PAYLOAD_FILES:
+        url = f"{base}/{rel_path}"
+        dest = staged_remote / rel_path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with urllib.request.urlopen(url, timeout=30) as response:
+                dest.write_bytes(response.read())
+        except (urllib.error.URLError, OSError) as error:
+            raise ControllerError(f"Failed to fetch {url}: {error}") from error
+    ensure_executable(staged_remote / "bin" / "expectations-ctl")
+    for rel_script in SKILL_EXECUTABLE_SCRIPTS:
+        ensure_executable(staged_remote / "skills" / SKILL_NAME / rel_script)
+    remote_meta: dict[str, str | None] = {
+        "git_commit": None,
+        "git_ref": source_meta.get("git_ref"),
+        "remote_url": source_meta.get("remote_url"),
+    }
+    return staged_remote, remote_meta, source_meta.get("git_ref")
+
+
+def _stage_via_git(
+    git_source: str,
+    source_meta: dict[str, Any],
+    requested_ref: str | None,
+    staging_parent: Path,
+) -> tuple[Path, dict[str, str | None], str | None]:
+    """Clone git_source (preferring a shallow --depth 1 clone) and checkout target_ref."""
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        raise ControllerError("git executable not found in PATH")
+
+    target_ref = requested_ref
+    if target_ref is None:
+        saved_ref = source_meta.get("git_ref")
+        if saved_ref and saved_ref != "HEAD":
+            target_ref = saved_ref
+
+    cloned = staging_parent / "repo"
+
+    def _run_git(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        try:
+            return subprocess.run(cmd, check=False, capture_output=True, text=True)
+        except OSError as error:
+            raise ControllerError(f"Failed to execute git: {error}") from error
+
+    # Prefer shallow clone (--depth 1), passing --branch when target_ref is a branch/tag.
+    if target_ref:
+        shallow_cmd = [git_bin, "clone", "--quiet", "--depth", "1", "--branch", target_ref, git_source, str(cloned)]
+        clone_proc = _run_git(shallow_cmd)
+        if clone_proc.returncode != 0:
+            # target_ref may be a commit SHA or unadvertised ref; fall back to full clone + checkout.
+            if cloned.exists():
+                shutil.rmtree(cloned)
+            fallback_proc = _run_git([git_bin, "clone", "--quiet", git_source, str(cloned)])
+            if fallback_proc.returncode != 0:
+                raise ControllerError(
+                    f"Failed to fetch updates from {git_source}: {fallback_proc.stderr.strip()}"
+                )
+            checkout_proc = _run_git([git_bin, "-C", str(cloned), "checkout", "--quiet", target_ref])
+            if checkout_proc.returncode != 0:
+                raise ControllerError(
+                    f"Failed to checkout ref '{target_ref}' from {git_source}: {checkout_proc.stderr.strip()}"
+                )
+    else:
+        clone_proc = _run_git([git_bin, "clone", "--quiet", "--depth", "1", git_source, str(cloned)])
+        if clone_proc.returncode != 0:
+            if cloned.exists():
+                shutil.rmtree(cloned)
+            clone_proc = _run_git([git_bin, "clone", "--quiet", git_source, str(cloned)])
+            if clone_proc.returncode != 0:
+                raise ControllerError(
+                    f"Failed to fetch updates from {git_source}: {clone_proc.stderr.strip()}"
+                )
+
+    git_meta = detect_git_metadata(cloned)
+    effective_ref = target_ref or git_meta["git_ref"]
+    git_meta["git_ref"] = effective_ref
+    git_meta["remote_url"] = source_meta.get("remote_url") or git_meta["remote_url"]
+    return cloned, git_meta, effective_ref
+
+
 def stage_update_source(
     source_meta: dict[str, Any],
     requested_ref: str | None,
     staging_parent: Path,
 ) -> tuple[Path, dict[str, str | None], str | None]:
     """Fetch or locate the candidate update source inside staging_parent."""
+    source_kind = source_meta.get("kind")
     remote_url = source_meta.get("remote_url")
+    raw_base_url = source_meta.get("raw_base_url")
     local_path_raw = source_meta.get("path")
     local_path = Path(local_path_raw) if local_path_raw else None
+
+    # For remote (curl | sh) installs without an explicit --ref, prefer HTTP raw_base_url
+    # directly so updates work even when git is absent or blocked by a proxy.
+    if source_kind == "remote" and raw_base_url and requested_ref is None:
+        return _stage_via_http(str(raw_base_url), source_meta, staging_parent)
 
     git_source: str | None = None
     if remote_url:
@@ -930,67 +1026,18 @@ def stage_update_source(
         git_source = str(local_path)
 
     if git_source is not None:
-        cloned = staging_parent / "repo"
-        clone_proc = subprocess.run(
-            ["git", "clone", "--quiet", git_source, str(cloned)],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        if clone_proc.returncode != 0:
-            raise ControllerError(
-                f"Failed to fetch updates from {git_source}: {clone_proc.stderr.strip()}"
-            )
-
-        target_ref = requested_ref
-        if target_ref is None:
-            saved_ref = source_meta.get("git_ref")
-            if saved_ref and saved_ref != "HEAD":
-                target_ref = saved_ref
-
-        if target_ref:
-            checkout_proc = subprocess.run(
-                ["git", "-C", str(cloned), "checkout", "--quiet", target_ref],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            if checkout_proc.returncode != 0:
-                raise ControllerError(
-                    f"Failed to checkout ref '{target_ref}' from {git_source}: {checkout_proc.stderr.strip()}"
-                )
-
-        git_meta = detect_git_metadata(cloned)
-        effective_ref = target_ref or git_meta["git_ref"]
-        git_meta["git_ref"] = effective_ref
-        git_meta["remote_url"] = remote_url or git_meta["remote_url"]
-        return cloned, git_meta, effective_ref
+        try:
+            return _stage_via_git(git_source, source_meta, requested_ref, staging_parent)
+        except ControllerError:
+            if raw_base_url and requested_ref is None:
+                return _stage_via_http(str(raw_base_url), source_meta, staging_parent)
+            raise
 
     if requested_ref is not None:
         raise ControllerError("--ref requires a Git-backed source repository.")
 
-    raw_base_url = source_meta.get("raw_base_url")
     if raw_base_url:
-        staged_remote = staging_parent / "remote"
-        base = str(raw_base_url).rstrip("/")
-        for rel_path in REMOTE_PAYLOAD_FILES:
-            url = f"{base}/{rel_path}"
-            dest = staged_remote / rel_path
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                with urllib.request.urlopen(url, timeout=30) as response:
-                    dest.write_bytes(response.read())
-            except (urllib.error.URLError, OSError) as error:
-                raise ControllerError(f"Failed to fetch {url}: {error}") from error
-        ensure_executable(staged_remote / "bin" / "expectations-ctl")
-        for rel_script in SKILL_EXECUTABLE_SCRIPTS:
-            ensure_executable(staged_remote / "skills" / SKILL_NAME / rel_script)
-        remote_meta: dict[str, str | None] = {
-            "git_commit": None,
-            "git_ref": source_meta.get("git_ref"),
-            "remote_url": None,
-        }
-        return staged_remote, remote_meta, source_meta.get("git_ref")
+        return _stage_via_http(str(raw_base_url), source_meta, staging_parent)
 
     if local_path is None or not local_path.is_dir():
         raise ControllerError(f"Configured source path does not exist: {local_path_raw}")

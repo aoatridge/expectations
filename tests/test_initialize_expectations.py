@@ -943,6 +943,301 @@ class InitializeExpectationsTests(unittest.TestCase):
         self.assertEqual(failed.returncode, 2)
         self.assertEqual((repo / "EXPECTATIONS.md").read_text(encoding="utf-8"), original_root)
 
+    # --- Regression tests for H1, H2, H5 ---
+
+    def test_h1_generic_app_names_and_in_app_dependencies_do_not_false_positive(self):
+        repo = self._make_large_multi_app_repo()
+        # Add common-noun Django apps that previously caused false positives
+        for common_app in ("logging", "users", "search", "orders", "events", "tasks", "auth", "admin", "reports"):
+            d = repo / "apps" / common_app
+            d.mkdir(parents=True)
+            (d / "apps.py").write_text(f"# {common_app}\n", encoding="utf-8")
+        # Also test per-repo .expectations.toml custom generic name
+        custom_app = repo / "apps" / "telemetryhub"
+        custom_app.mkdir(parents=True)
+        (custom_app / "apps.py").write_text("# telemetryhub\n", encoding="utf-8")
+        (repo / ".expectations.toml").write_text(
+            'generic_app_names = ["telemetryhub"]\n',
+            encoding="utf-8",
+        )
+        global_file = self.make_non_git_workspace() / "global_expectations.md"
+
+        # 1. Root rule "Use structured logging everywhere." is NOT forced into apps/logging
+        loc_log = self.run_cli(
+            "locate",
+            str(repo),
+            "--subject", "structured-logging",
+            "--text", "Use structured logging everywhere.",
+            "--global-file", str(global_file),
+            "--format", "json",
+        )
+        self.assertEqual(loc_log.returncode, 0, loc_log.stderr)
+        loc_log_data = json.loads(loc_log.stdout)
+        self.assertEqual(loc_log_data["recommended_scope"], ".")
+        self.assertFalse(loc_log_data["root_dump_prevented"])
+
+        write_log = self.run_cli(
+            str(repo),
+            "--category", "Observability",
+            "--subject", "structured-logging",
+            "--expectation", "Use structured logging everywhere.",
+            "--strict-scope",
+            "--global-file", str(global_file),
+        )
+        self.assertEqual(write_log.returncode, 0, write_log.stderr)
+
+        # 1b. Per-repo .expectations.toml generic name is also respected at root
+        write_custom = self.run_cli(
+            str(repo),
+            "--category", "Observability",
+            "--subject", "telemetry-events",
+            "--expectation", "Emit telemetryhub metrics for all requests.",
+            "--strict-scope",
+            "--global-file", str(global_file),
+        )
+        self.assertEqual(write_custom.returncode, 0, write_custom.stderr)
+
+        # 2. Billing rule mentioning inventory is NOT redirected out of apps/billing
+        billing_dir = repo / "apps" / "billing"
+        loc_dep = self.run_cli(
+            "locate",
+            str(billing_dir),
+            "--subject", "no-inventory-imports",
+            "--text", "Never import inventory models.",
+            "--global-file", str(global_file),
+            "--format", "json",
+        )
+        self.assertEqual(loc_dep.returncode, 0, loc_dep.stderr)
+        loc_dep_data = json.loads(loc_dep.stdout)
+        self.assertEqual(loc_dep_data["recommended_scope"], "apps/billing")
+        self.assertFalse(loc_dep_data["root_dump_prevented"])
+
+        write_dep = self.run_cli(
+            str(billing_dir),
+            "--category", "Architecture",
+            "--subject", "no-inventory-imports",
+            "--expectation", "Never import inventory models.",
+            "--strict-scope",
+            "--global-file", str(global_file),
+        )
+        self.assertEqual(write_dep.returncode, 0, write_dep.stderr)
+
+        # 3. Billing rule mentioning two other apps is NOT refused as "multiple apps"
+        write_multi_dep = self.run_cli(
+            str(billing_dir),
+            "--category", "Architecture",
+            "--subject", "no-cross-app-imports",
+            "--expectation", "Never import inventory or shipping models directly.",
+            "--strict-scope",
+            "--global-file", str(global_file),
+        )
+        self.assertEqual(write_multi_dep.returncode, 0, write_multi_dep.stderr)
+
+        # 4. Audit does NOT flag any of those as misplaced
+        audit_res = self.run_cli("audit", str(repo), "--global-file", str(global_file), "--format", "json")
+        self.assertEqual(audit_res.returncode, 0, audit_res.stderr)
+        audit_data = json.loads(audit_res.stdout)
+        self.assertTrue(audit_data["clean"], audit_data)
+        self.assertEqual(audit_data["misplaced_rules"], [])
+
+        # 5. Name-only match at root has low confidence, path match has high confidence,
+        # and --scope-confirmed / --allow-root overrides --strict-scope refusal
+        loc_name = json.loads(
+            self.run_cli(
+                "locate",
+                str(repo),
+                "--text", "Use Decimal for billing totals.",
+                "--global-file", str(global_file),
+                "--format", "json",
+            ).stdout
+        )
+        self.assertEqual(loc_name["confidence"], "low")
+        self.assertIn("Low-confidence", loc_name["warning"])
+
+        loc_path = json.loads(
+            self.run_cli(
+                "locate",
+                str(repo),
+                "--text", "In apps/billing/apps.py, keep config minimal.",
+                "--global-file", str(global_file),
+                "--format", "json",
+            ).stdout
+        )
+        self.assertEqual(loc_path["confidence"], "high")
+
+        allowed_root = self.run_cli(
+            str(repo),
+            "--category", "Money",
+            "--subject", "billing-currency-note",
+            "--expectation", "Keep billing currency conventions consistent.",
+            "--strict-scope",
+            "--allow-root",
+            "--global-file", str(global_file),
+        )
+        self.assertEqual(allowed_root.returncode, 0, allowed_root.stderr)
+
+        confirmed_root = self.run_cli(
+            str(repo),
+            "--category", "Sync",
+            "--subject", "cross-sync",
+            "--expectation", "Keep billing and inventory totals synchronized.",
+            "--strict-scope",
+            "--scope-confirmed",
+            "--global-file", str(global_file),
+        )
+        self.assertEqual(confirmed_root.returncode, 0, confirmed_root.stderr)
+
+    def test_h2_utf8_bom_accepted_and_malformed_file_isolated_in_index_list_audit(self):
+        repo = self.make_repository()
+        billing = repo / "apps" / "billing"
+        users = repo / "apps" / "users"
+        billing.mkdir(parents=True)
+        users.mkdir(parents=True)
+        global_file = self.make_non_git_workspace() / "global_expectations.md"
+
+        # 1. UTF-8 BOM in root EXPECTATIONS.md is accepted everywhere
+        bom_content = (
+            "\ufeff# Expectations\n\n"
+            "## Testing\n\n"
+            "- `test-runner`: Run pytest with --reuse-db.\n"
+        )
+        (repo / "EXPECTATIONS.md").write_text(bom_content, encoding="utf-8")
+        self.assertEqual(
+            self.run_cli(
+                str(billing),
+                "--global-file", str(global_file),
+                "--category", "Money",
+                "--subject", "decimal-currency",
+                "--expectation", "Use Decimal for money.",
+            ).returncode,
+            0,
+        )
+
+        # Validate succeeds on BOM file + valid billing file
+        val_ok = self.run_cli("validate", str(repo), "--global-file", str(global_file))
+        self.assertEqual(val_ok.returncode, 0, val_ok.stderr)
+
+        # 2. Introduce one malformed file in apps/users/EXPECTATIONS.md (extra prose sentence)
+        (users / "EXPECTATIONS.md").write_text(
+            EXPECTED_FILE_HEADER
+            + "## Auth\n\n"
+            + "This is an accidental prose note added by a teammate.\n"
+            + "- `user-emails`: Normalize emails to lowercase.\n",
+            encoding="utf-8",
+        )
+
+        # index, list, and audit MUST NOT crash; they report per-file errors and keep valid files
+        idx_res = self.run_cli("index", str(repo), "--global-file", str(global_file), "--format", "json")
+        self.assertEqual(idx_res.returncode, 0, idx_res.stderr)
+        idx_data = json.loads(idx_res.stdout)
+        self.assertEqual(idx_data["file_count"], 2)
+        self.assertEqual(len(idx_data["errors"]), 1)
+        self.assertEqual(idx_data["errors"][0]["file"], "apps/users/EXPECTATIONS.md")
+        self.assertIn("line", idx_data["errors"][0]["error"].lower())
+        self.assertEqual(idx_data["health"]["parse_error_count"], 1)
+
+        list_res = self.run_cli("list", str(repo), "--global-file", str(global_file), "--json")
+        self.assertEqual(list_res.returncode, 0, list_res.stderr)
+        list_data = json.loads(list_res.stdout)
+        self.assertEqual(list_data["file_count"], 2)
+        self.assertEqual(len(list_data["errors"]), 1)
+        self.assertEqual(list_data["errors"][0]["file"], "apps/users/EXPECTATIONS.md")
+
+        audit_res = self.run_cli("audit", str(repo), "--global-file", str(global_file), "--format", "json")
+        self.assertEqual(audit_res.returncode, 0, audit_res.stderr)
+        audit_data = json.loads(audit_res.stdout)
+        self.assertFalse(audit_data["clean"])
+        self.assertEqual(len(audit_data["errors"]), 1)
+        self.assertEqual(audit_data["errors"][0]["file"], "apps/users/EXPECTATIONS.md")
+
+        # 3. resolve fails closed for malformed file in target's chain, but succeeds for unaffected sibling
+        res_users = self.run_cli("resolve", str(users), "--global-file", str(global_file))
+        self.assertEqual(res_users.returncode, 2)
+        self.assertIn("apps/users/EXPECTATIONS.md", res_users.stderr)
+
+        res_billing = self.run_cli("resolve", str(billing), "--global-file", str(global_file), "--format", "json")
+        self.assertEqual(res_billing.returncode, 0, res_billing.stderr)
+        billing_subjects = {e["subject"] for e in json.loads(res_billing.stdout)["expectations"]}
+        self.assertEqual(billing_subjects, {"test-runner", "decimal-currency"})
+
+        # validate still fails closed on the repo containing the malformed file
+        val_bad = self.run_cli("validate", str(repo), "--global-file", str(global_file))
+        self.assertEqual(val_bad.returncode, 2)
+        self.assertIn("apps/users/EXPECTATIONS.md", val_bad.stderr)
+
+    def test_h5_relocate_refuses_silent_overwrite_and_reports_collision_and_inheritance_impact(self):
+        repo = self.make_repository()
+        billing = repo / "apps" / "billing"
+        inventory = repo / "apps" / "inventory"
+        billing.mkdir(parents=True)
+        inventory.mkdir(parents=True)
+        (billing / "apps.py").write_text("# billing\n", encoding="utf-8")
+        (inventory / "apps.py").write_text("# inventory\n", encoding="utf-8")
+        global_file = self.make_non_git_workspace() / "global_expectations.md"
+
+        # Root has orm-queries; apps/billing overrides orm-queries with a different value
+        self.assertEqual(
+            self.run_cli(
+                str(repo),
+                "--global-file", str(global_file),
+                "--category", "Django",
+                "--subject", "orm-queries",
+                "--expectation", "Use select_related.",
+            ).returncode,
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                str(billing),
+                "--global-file", str(global_file),
+                "--category", "Django",
+                "--subject", "orm-queries",
+                "--expectation", "Wrap all billing writes in transaction.atomic().",
+            ).returncode,
+            0,
+        )
+        original_root = (repo / "EXPECTATIONS.md").read_text(encoding="utf-8")
+        original_billing = (billing / "EXPECTATIONS.md").read_text(encoding="utf-8")
+
+        # Without --overwrite, relocate refuses and preserves destination override
+        refused = self.run_cli(
+            "relocate",
+            "--from", str(repo),
+            "--to", str(billing),
+            "--subject", "orm-queries",
+            "--global-file", str(global_file),
+        )
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("--overwrite", refused.stderr)
+        self.assertIn("orm-queries", refused.stderr)
+        self.assertEqual((repo / "EXPECTATIONS.md").read_text(encoding="utf-8"), original_root)
+        self.assertEqual((billing / "EXPECTATIONS.md").read_text(encoding="utf-8"), original_billing)
+
+        # With --overwrite, relocate replaces destination and reports collision + inheritance impact
+        forced = self.run_cli(
+            "relocate",
+            "--from", str(repo),
+            "--to", str(billing),
+            "--subject", "orm-queries",
+            "--overwrite",
+            "--global-file", str(global_file),
+            "--format", "json",
+        )
+        self.assertEqual(forced.returncode, 0, forced.stderr)
+        data = json.loads(forced.stdout)
+        self.assertEqual(len(data["collisions"]), 1)
+        self.assertEqual(data["collisions"][0]["subject"], "orm-queries")
+        self.assertTrue(data["collisions"][0]["overwritten"])
+        self.assertEqual(
+            data["collisions"][0]["existing_expectation"],
+            "Wrap all billing writes in transaction.atomic().",
+        )
+        self.assertEqual(data["collisions"][0]["incoming_expectation"], "Use select_related.")
+        self.assertIn("Use select_related.", (billing / "EXPECTATIONS.md").read_text(encoding="utf-8"))
+        # Inheritance impact reports that apps/inventory no longer inherits orm-queries
+        self.assertEqual(len(data["inheritance_impact"]), 1)
+        self.assertIn("apps/inventory", data["inheritance_impact"][0]["scopes_losing_inheritance"])
+
 
 if __name__ == "__main__":
     unittest.main()
