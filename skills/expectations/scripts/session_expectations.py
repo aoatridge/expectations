@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Discover, read, and mine past or current coding-agent sessions for candidate expectations.
+"""Internal library to discover, read, and mine coding-agent sessions for candidate expectations.
 
 Strictly read-only: never modifies any EXPECTATIONS.md file. Users must explicitly
-accept or reject suggested candidates before applying them with initialize_expectations.py.
+accept or reject suggested candidates before any expectation is written.
 """
 
 from __future__ import annotations
 
-import argparse
 from collections import deque
 import importlib.util
 import json
@@ -626,7 +625,7 @@ def discover_sessions(
     warnings: list[str] = []
     if all_projects:
         warnings.append(
-            "WARNING: --all-projects is enabled; sessions from other projects may be included."
+            "WARNING: all_projects is enabled; sessions from other projects may be included."
         )
     else:
         raw_project = project if project is not None else Path.cwd()
@@ -749,7 +748,7 @@ def discover_sessions(
                     ):
                         _queue_candidate("cursor", fpath, cursor_root, False)
 
-            # If a user passed --cursor-dir pointing directly at a transcripts folder
+            # If cursor_dirs points directly at a transcripts folder
             if cursor_dirs and str(cursor_root) in {
                 str(Path(d).expanduser().resolve()) for d in cursor_dirs
             }:
@@ -1502,14 +1501,14 @@ def format_suggestions_markdown(result: dict[str, Any]) -> str:
             lines.append(f"### {idx}. `{cand['target_file']}` ({badge})")
             lines.append(f"- Scope choices (ask user before writing): {scope_opts}")
             lines.append(f"- Category: `## {cand['category']}`")
-            lines.append(f"- Rule: `- \`{cand['subject']}\`: {cand['expectation']}`")
+            lines.append(f"- Rule: `- \\`{cand['subject']}\\`: {cand['expectation']}`")
             lines.append(
                 f"- Provenance: {prov['harness']} session `{prov['session_id']}` (turn {prov['turn_index']})"
             )
             if cand["status"] == "override" and cand.get("existing"):
                 ex = cand["existing"]
                 lines.append(
-                    f"- Existing rule (`{ex['source']}`): `- \`{ex['subject']}\`: {ex['expectation']}`"
+                    f"- Existing rule (`{ex['source']}`): `- \\`{ex['subject']}\\`: {ex['expectation']}`"
                 )
             lines.append("")
 
@@ -1531,316 +1530,11 @@ def format_suggestions_markdown(result: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _add_source_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--project",
-        help="Project directory used to filter discovered harness sessions (default: current directory).",
-    )
-    parser.add_argument(
-        "--all-projects",
-        action="store_true",
-        help="Include discovered sessions from all projects instead of filtering to --project.",
-    )
-    parser.add_argument(
-        "--harness",
-        choices=("all", "claude", "codex", "cursor", "generic"),
-        default="all",
-        help="Limit session discovery to one harness (default: all).",
-    )
-    parser.add_argument(
-        "--claude-dir",
-        action="append",
-        default=[],
-        help="Additional Claude Code config directory (repeatable).",
-    )
-    parser.add_argument(
-        "--codex-dir",
-        action="append",
-        default=[],
-        help="Additional Codex config directory (repeatable).",
-    )
-    parser.add_argument(
-        "--cursor-dir",
-        action="append",
-        default=[],
-        help="Additional Cursor config or transcript directory (repeatable).",
-    )
-    parser.add_argument(
-        "--path",
-        action="append",
-        default=[],
-        help="Explicit session transcript file or directory to include (repeatable).",
-    )
-    parser.add_argument(
-        "--limit",
-        type=int,
-        default=20,
-        help="Maximum number of sessions to include, newest first (default: 20).",
-    )
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description=(
-            "Discover, read, and suggest candidate expectations from current or past "
-            "coding-agent sessions (strictly read-only)."
-        )
-    )
-    subparsers = parser.add_subparsers(dest="subcommand", required=True)
-
-    discover_parser = subparsers.add_parser(
-        "discover",
-        help="Discover past session transcripts across Claude Code, Codex, Cursor, and explicit paths.",
-    )
-    _add_source_arguments(discover_parser)
-    discover_parser.add_argument(
-        "--format",
-        choices=("markdown", "json"),
-        default="markdown",
-    )
-
-    read_parser = subparsers.add_parser(
-        "read",
-        help="Read and normalize turns from discovered or explicit session transcripts.",
-    )
-    _add_source_arguments(read_parser)
-    read_parser.add_argument(
-        "--roles",
-        default="user,assistant",
-        help="Comma-separated roles to include (default: user,assistant).",
-    )
-    read_parser.add_argument(
-        "--max-turns",
-        type=int,
-        default=80,
-        help="Maximum turns per session (default: 80).",
-    )
-    read_parser.add_argument(
-        "--max-chars",
-        type=int,
-        default=1200,
-        help="Maximum characters per turn (default: 1200).",
-    )
-    read_parser.add_argument(
-        "--format",
-        choices=("markdown", "json"),
-        default="markdown",
-    )
-
-    suggest_parser = subparsers.add_parser(
-        "suggest",
-        help=(
-            "Extract candidate expectations from current/past session context and compare "
-            "against existing resolved EXPECTATIONS.md without modifying any files."
-        ),
-    )
-    _add_source_arguments(suggest_parser)
-    suggest_parser.add_argument(
-        "--target",
-        default=".",
-        help="Default target folder for resolving existing expectations and scoping rules (default: .).",
-    )
-    suggest_parser.add_argument(
-        "--root",
-        help="Explicit workspace root boundary (optional; defaults to enclosing .git root).",
-    )
-    suggest_parser.add_argument(
-        "--global-file",
-        help="Override the global EXPECTATIONS.md file path.",
-    )
-    suggest_parser.add_argument(
-        "--text",
-        action="append",
-        default=[],
-        help="Current-session guidance or correction text to analyze directly (repeatable).",
-    )
-    suggest_parser.add_argument(
-        "--stdin",
-        action="store_true",
-        help="Read current-session transcript or notes from stdin.",
-    )
-    suggest_parser.add_argument(
-        "--no-discover",
-        action="store_true",
-        help="Skip auto-discovering past harness sessions (analyze only --text, --stdin, and --path).",
-    )
-    suggest_parser.add_argument(
-        "--format",
-        choices=("markdown", "json"),
-        default="markdown",
-    )
-
-    return parser
-
-
-def run(arguments: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(arguments)
-
-    try:
-        if getattr(args, "all_projects", False):
-            print(
-                "Warning: --all-projects is enabled; sessions from other projects may be included.",
-                file=sys.stderr,
-            )
-
-        if args.subcommand == "discover":
-            project_path = Path(args.project) if args.project else None
-            result = discover_sessions(
-                project=project_path,
-                all_projects=args.all_projects,
-                harness=args.harness,
-                claude_dirs=args.claude_dir,
-                codex_dirs=args.codex_dir,
-                cursor_dirs=args.cursor_dir,
-                explicit_paths=args.path,
-                limit=args.limit,
-            )
-            if args.format == "json":
-                print(json.dumps(result, indent=2))
-            else:
-                print(format_discovered_markdown(result), end="")
-            return 0
-
-        if args.subcommand == "read":
-            roles = frozenset(
-                r.strip().lower() for r in args.roles.split(",") if r.strip()
-            )
-            project_path = Path(args.project) if args.project else None
-            discovered = discover_sessions(
-                project=project_path,
-                all_projects=args.all_projects,
-                harness=args.harness,
-                claude_dirs=args.claude_dir,
-                codex_dirs=args.codex_dir,
-                cursor_dirs=args.cursor_dir,
-                explicit_paths=args.path,
-                limit=args.limit,
-            )
-            transcripts: list[dict[str, Any]] = []
-            warnings = list(discovered["warnings"])
-            for entry in discovered["sessions"]:
-                parsed = parse_session_file(
-                    Path(entry["path"]),
-                    harness=entry["harness"],
-                    roles=roles,
-                    max_turns=args.max_turns,
-                    max_chars=args.max_chars,
-                )
-                warnings.extend(parsed["warnings"])
-                transcripts.append(parsed)
-            if args.format == "json":
-                print(
-                    json.dumps(
-                        {
-                            "sessions": transcripts,
-                            "warnings": warnings,
-                        },
-                        indent=2,
-                    )
-                )
-            else:
-                print(format_read_markdown(transcripts, warnings), end="")
-            return 0
-
-        if args.subcommand == "suggest":
-            init_mod = _load_initialize_module()
-            target_path = Path(args.target).expanduser().resolve()
-            if not target_path.exists():
-                raise ValueError(f"Target path does not exist: {target_path}")
-            target_dir = target_path if target_path.is_dir() else target_path.parent
-            root_path = Path(args.root) if args.root else None
-            global_path = Path(args.global_file) if args.global_file else None
-            repo_root = init_mod.resolve_repository_root(target_dir, root_path)
-
-            transcripts = []
-            warnings = []
-
-            # Current-session direct text / stdin inputs
-            if args.text:
-                turns = [
-                    {
-                        "turn_index": idx,
-                        "role": "user",
-                        "text": text,
-                        "timestamp": None,
-                    }
-                    for idx, text in enumerate(args.text, start=1)
-                ]
-                transcripts.append(
-                    {
-                        "harness": "current-session",
-                        "session_id": "current",
-                        "path": "<current-session>",
-                        "project_cwd": str(target_dir),
-                        "modified_at": "",
-                        "turns": turns,
-                        "malformed_lines": 0,
-                        "warnings": [],
-                    }
-                )
-
-            if args.stdin:
-                stdin_text = sys.stdin.read()
-                if stdin_text.strip():
-                    transcripts.append(
-                        {
-                            "harness": "current-session",
-                            "session_id": "stdin",
-                            "path": "<stdin>",
-                            "project_cwd": str(target_dir),
-                            "modified_at": "",
-                            "turns": _parse_plain_text_transcript(stdin_text),
-                            "malformed_lines": 0,
-                            "warnings": [],
-                        }
-                    )
-
-            # Past session files (explicit --path or auto-discovered across harnesses)
-            should_discover = (not args.no_discover) or bool(args.path)
-            if should_discover:
-                project_path = Path(args.project) if args.project else repo_root
-                effective_harness = "generic" if args.no_discover else args.harness
-                discovered = discover_sessions(
-                    project=project_path,
-                    all_projects=args.all_projects,
-                    harness=effective_harness,
-                    claude_dirs=args.claude_dir,
-                    codex_dirs=args.codex_dir,
-                    cursor_dirs=args.cursor_dir,
-                    explicit_paths=args.path,
-                    limit=args.limit,
-                )
-                warnings.extend(discovered["warnings"])
-                for entry in discovered["sessions"]:
-                    parsed = parse_session_file(
-                        Path(entry["path"]),
-                        harness=entry["harness"],
-                        roles=frozenset({"user"}),
-                    )
-                    warnings.extend(parsed["warnings"])
-                    transcripts.append(parsed)
-
-            suggestion_result = extract_candidates_from_transcripts(
-                transcripts=transcripts,
-                target_dir=target_dir,
-                repo_root=repo_root,
-                root=root_path,
-                global_file=global_path,
-            )
-            suggestion_result["sessions_analyzed"] = len(transcripts)
-            suggestion_result["warnings"] = warnings
-
-            if args.format == "json":
-                print(json.dumps(suggestion_result, indent=2))
-            else:
-                print(format_suggestions_markdown(suggestion_result), end="")
-            return 0
-    except (OSError, ValueError) as error:
-        print(f"Error: {error}", file=sys.stderr)
-        return 2
-    return 2
-
 
 if __name__ == "__main__":
-    raise SystemExit(run())
+    print(
+        "Error: session_expectations.py is an internal library module with no CLI interface. "
+        "Use expectations-ctl (install, update, uninstall) for setup.",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)

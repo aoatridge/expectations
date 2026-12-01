@@ -1,10 +1,12 @@
 # expectations
 
-Folder-scoped, fail-closed `EXPECTATIONS.md` toolkit and multi-harness skill installer for coding agents (Claude Code, Codex, Cursor, and custom harnesses).
+Folder-scoped, fail-closed `EXPECTATIONS.md` skill and multi-harness installer for coding agents (Claude Code, Codex, Cursor, and custom harnesses).
+
+`expectations` is a skill **for your AI**, not a CLI workflow for you: install it once, and then just talk to your AI naturally. Your agent handles creating expectations, placing them in the right scope, stamping expiry dates, inspecting what's expiring, and keeping files organized.
 
 Zero third-party dependencies — built with Python 3 stdlib and a thin POSIX `install.sh` bootstrapper (requires only `sh`, `curl`, and `python3`; no Node, npm, or `git clone` step).
 
-## Quickstart: One-Line Install & Uninstall
+## Quickstart: Install, Update & Uninstall
 
 ### Install
 
@@ -19,7 +21,7 @@ Running the installer launches a short interactive setup in your terminal (it au
 3. **Pick install mode:** Choose `symlink` (default, easy updates from the canonical store) or `copy`.
 4. **Confirm:** Review the summary and confirm before any files are written.
 
-The installer places a canonical copy and `manifest.json` in `~/.local/share/expectations` (or `$XDG_DATA_HOME/expectations`), installs a CLI shim at `~/.local/bin/expectations-ctl`, and links or copies `expectations` into every folder you selected.
+The installer places a canonical copy and `manifest.json` in `~/.local/share/expectations` (or `$XDG_DATA_HOME/expectations`), installs a setup shim at `~/.local/bin/expectations-ctl`, and links or copies `expectations` into every folder you selected.
 
 For automated or non-interactive runs (such as CI), pass `--yes` to accept detected defaults without prompting, or `--dry-run` to preview without changing any files:
 
@@ -39,9 +41,7 @@ expectations-ctl uninstall
 `uninstall` verifies ownership (symlink targets / SHA-256 hashes) and removes every file, symlink, manifest, and empty directory created by the installer — including any custom or multi-instance folders — in one command. It fails closed if a managed target was repointed or edited by hand (pass `--force` to override), and never modifies user prompt files (`CLAUDE.md`, `AGENTS.md`, etc.), your global `~/.expectations/EXPECTATIONS.md`, or any project `EXPECTATIONS.md` files.
 
 ```sh
-# Inspect installation status or preview uninstall
-expectations-ctl status
-expectations-ctl status --json
+# Preview uninstall without changing any files
 expectations-ctl uninstall --dry-run
 ```
 
@@ -56,6 +56,8 @@ When developing locally inside a clone of this repository, `./install.sh` uses y
 
 ## How `EXPECTATIONS.md` Works
 
+Once installed, there are **no operational CLI commands, flags, or manual configuration steps** to learn — just talk to your AI agent in plain language (or edit `EXPECTATIONS.md` directly in your editor).
+
 ### Global + Per-App Hierarchy
 
 Expectations layer from a single user-wide global base down to the narrowest app or folder you are working in:
@@ -69,28 +71,28 @@ Rules with different `kebab-case` subjects accumulate across every layer. When t
 
 ### One-Time Startup Index
 
-When `/expectations` loads in a session, it runs a **one-time startup index** at the very beginning (not repeated on every turn) to map:
+When `/expectations` loads in a session, the AI runs a **one-time startup index** at the very beginning (not repeated on every turn) to map:
 
 - Your global `EXPECTATIONS.md` (subjects, categories, rule count)
 - Every `EXPECTATIONS.md` across the repository (relative scopes, subjects, rule counts)
 - Detected app/package boundaries (`apps/<name>`, `packages/<name>`, `services/<name>`, and folders with `apps.py`, `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, etc.)
-- Scoping health alerts (misplaced app rules or mixed-app files)
+- Scoping health alerts (misplaced app rules or mixed-app files) and any expired or nearing-expiry expectations
 
 ### Ask-Before-Write Scope Confirmation & Nearest-App Placement
 
-- **Always asks before choosing a level:** Whenever you ask to record a new expectation (for example, *"never zip or compress a file"*), the skill asks whether you want it **global** (so it applies to every project on your machine) or **per-app / per-project** (just for this project or owning app) — it never silently picks a level.
-- **No root-level dumping:** In multi-app repositories (including 30–40+ app codebases), per-app rules are placed in the nearest owning app directory (`apps/billing/EXPECTATIONS.md`), never dumped into the repository root `EXPECTATIONS.md`.
+- **Always asks before choosing a level:** Whenever you ask to record a new expectation (for example, *"never zip or compress a file"*), the AI asks whether you want it **global** (so it applies to every project on your machine) or **per-app / per-project** (just for this project or owning app) — it never silently picks a level.
+- **No root-level dumping:** In multi-app repositories (including 30–40+ app codebases), the AI automatically places per-app rules in the nearest owning app directory (`apps/billing/EXPECTATIONS.md`) rather than dumping them into the repository root `EXPECTATIONS.md`.
 
 ### Proactive Maintenance & Splitting
 
-As your codebase evolves, the skill actively helps keep expectations clean and properly scoped:
+As your codebase evolves, your AI actively helps keep expectations clean and properly scoped:
 
-- **Audit:** Detects misplaced app-specific rules sitting at the repo root or wrong folder, mixed-app files that combine rules from multiple apps, redundant child duplicates, and empty `EXPECTATIONS.md` files.
-- **Split & Relocate:** Atomically breaks apart mixed root or parent `EXPECTATIONS.md` files and moves each subject into its owning app directory, writing targets first so no rule is lost, pruning empty categories, and cleanly removing empty source files.
+- **Scoping audits:** Detects misplaced app-specific rules sitting at the repo root or wrong folder, mixed-app files that combine rules from multiple apps, redundant child duplicates, and empty `EXPECTATIONS.md` files.
+- **Safe splitting & relocation:** Atomically breaks apart mixed root or parent `EXPECTATIONS.md` files and moves each subject into its owning app directory, avoiding silent overwrites of conflicting rules, reporting inheritance changes, pruning empty categories, and cleanly removing empty source files.
 
 ### Short-Lived / Expiring Expectations
 
-Sometimes a rule is temporary — for example, a migration guardrail, a feature-flag workaround, or a rule tied to a sibling ticket another developer is finishing. You can attach an optional concrete expiry date to any entry using a trailing `[expires: YYYY-MM-DD]` tag:
+Sometimes a rule is temporary — for example, a migration guardrail, a feature-flag workaround, or a rule tied to a sibling ticket another developer is finishing. Any entry can carry an optional concrete expiry date using a trailing `[expires: YYYY-MM-DD]` tag:
 
 ```markdown
 ## Migrations
@@ -98,70 +100,19 @@ Sometimes a rule is temporary — for example, a migration guardrail, a feature-
 - `v1-fallback`: Keep the v1 checkout fallback enabled until BILL-42 ships. [expires: 2026-06-15]
 ```
 
-#### Creating Expiring Expectations
+#### Creating & Reviewing Expiring Expectations
 
-- **Natural-language creation:** Ask your agent in plain language (for example, *"create an expectation that expires in a week"* or *"keep this workaround until June 15"*). The AI computes the concrete ISO calendar date and writes the trailing `[expires: YYYY-MM-DD]` tag directly into the `EXPECTATIONS.md` entry — relative durations are never stored in the file.
-- **Backwards-compatible & resilient:** Plain entries without an expiry tag continue to work unchanged. Malformed tags (such as a non-ISO format or invalid calendar date) emit a non-fatal warning (`expiry_warning`) without crashing parsing.
-
-#### Expiry Reporting & Inspection
-
-`index`, `audit`, `list`, and `resolve` evaluate expiry metadata and accept:
-
-- `--today YYYY-MM-DD` — optional deterministic reference date for evaluation.
-- `--expiring-within-days N` — non-negative threshold for flagging upcoming expirations as `expiring_soon` (default: `3`).
-
-Each entry reports:
-
-- `expiry_status`: `none` (no valid expiry tag), `valid` (beyond the threshold), `expiring_soon` (today through `N` days ahead), or `expired` (in the past).
-- `days_remaining`: non-negative integer for `valid` and `expiring_soon` entries (`0` when expiring today; `null` otherwise).
-- `days_overdue`: positive integer for `expired` entries (`null` otherwise).
+- **Natural-language creation:** Ask your AI in plain language (for example, *"create an expectation that expires in a week"* or *"keep this workaround until June 15"*). The AI computes the concrete ISO calendar date and writes the trailing `[expires: YYYY-MM-DD]` tag directly into the `EXPECTATIONS.md` entry — relative durations are never stored in the file.
+- **Conversational expiry inspection:** Ask your AI what's expiring (or let it check automatically during startup indexing, resolution, and audits). The AI automatically surfaces both **expired** rules (with days overdue) and **nearing-expiry** rules (within a few days of their date).
+- **Backwards-compatible & resilient:** Plain entries without an expiry tag continue to work unchanged. Malformed tags (such as a non-ISO format or invalid calendar date) surface a non-fatal warning without crashing.
 
 #### No-Auto-Prune Policy
 
-Expired expectations are **never** automatically deleted, pruned, hidden, or silently dropped. They remain active in `EXPECTATIONS.md` and in all script outputs until you explicitly act on them. Because a sibling ticket or rollout owned by another developer may not have landed yet, `SKILL.md` instructs the agent to surface expired or nearing-expiry rules conversationally (with days overdue or remaining) and ask whether you want to **remove**, **extend** (by updating the `[expires: YYYY-MM-DD]` date), or **ignore** them.
-
-### Special Use Cases & Scope Overrides
-
-#### Per-Repo Scope Overrides (`.expectations.toml`)
-
-If your repository has app folders with common words that frequently appear in cross-cutting rules, add a `.expectations.toml` file at the repository root to extend the built-in `GENERIC_APP_NAMES` ignore list:
-
-```toml
-# <repo-root>/.expectations.toml
-[scoping]
-generic_app_names = ["portal", "platform", "accounts"]
-```
-
-`generic_app_names` is also accepted at the top level or under `[expectations]` (case-insensitive). Listed names suppress low-confidence name-only misplacement matches in `locate` and `audit`, while explicit path mentions (such as `apps/portal/...`) continue to match with high confidence.
-
-#### Confirmed Root Writes Under `--strict-scope`
-
-`--strict-scope` fails closed if a rule targeted at the repository root (or a container directory like `apps/`) matches a specific app or references multiple apps. When a rule is **intentionally repo-wide** despite mentioning an app name, pass `--scope-confirmed` (or its alias `--allow-root`) to confirm the scope and bypass the refusal:
-
-```sh
-python3 skills/expectations/scripts/initialize_expectations.py . \
-  --category Architecture --subject billing-events \
-  --expectation "Emit versioned events whenever any service publishes billing telemetry." \
-  --strict-scope --scope-confirmed
-```
-
-#### Safe Relocation (`--overwrite`, Collisions & Inheritance Impact)
-
-`relocate` validates the source and every destination file before writing anything:
-
-- **No silent overwrites:** If a subject already exists in the destination `EXPECTATIONS.md` with a *different* value, `relocate` refuses and fails closed unless you pass `--overwrite`. (Identical destination values are handled cleanly without `--overwrite`.)
-- **Collision & inheritance impact reporting:** Both Markdown and JSON outputs report any handled collisions (`collisions` / `## Collisions Handled`, including the previous value) and any `inheritance_impact` (`## Inheritance Impact`) listing other app scopes that will no longer inherit a rule moved down from the repository root or a container directory.
-
-```sh
-python3 skills/expectations/scripts/initialize_expectations.py relocate \
-  --from . --to apps/billing --subject orm-queries --overwrite
-```
+Expired expectations are **never** automatically deleted, pruned, hidden, or silently dropped. They remain active in `EXPECTATIONS.md` until you explicitly act on them. Because a sibling ticket or rollout owned by another developer may not have landed yet, the AI surfaces expired or nearing-expiry rules conversationally (with days overdue or remaining) and asks whether you want to **remove**, **extend** (by updating the `[expires: YYYY-MM-DD]` date), or **ignore** them.
 
 ### Managing Expectations
 
-You do not need any manual CLI commands to edit `EXPECTATIONS.md`:
-
-- **Through your AI agent:** Ask your agent in plain language (for example, *"add an expectation that..."*, *"what are my expectations for this folder?"*, *"audit and split our root expectations into app folders"*, *"remove the `orm-queries` expectation here"*, or *"suggest expectations from this conversation / my past sessions"*). The installed `expectations` skill handles indexing, scoping, creating, updating, resolving, auditing, relocating, validating, and suggesting rules.
+- **Through your AI agent:** Ask your agent in plain language (for example, *"add an expectation that..."*, *"what are my expectations for this folder?"*, *"which expectations are expiring soon?"*, *"audit and split our root expectations into app folders"*, *"remove the `orm-queries` expectation here"*, or *"suggest expectations from this conversation / my past sessions"*). The installed `expectations` skill handles everything automatically.
 - **Directly in your editor:** `EXPECTATIONS.md` files are plain Markdown files — you can read and edit them directly at any time.
 
 ### Suggesting Expectations from Current or Past Sessions
@@ -169,7 +120,7 @@ You do not need any manual CLI commands to edit `EXPECTATIONS.md`:
 Inside any active session, you can ask your agent to review the current conversation or past sessions and propose candidate rules (for example, *"mine this session for expectations"* or *"suggest expectations from my recent sessions for this repo"*):
 
 - **Current session context:** The skill inspects corrections, standing preferences, architectural rules, and tool/testing constraints established in the active conversation.
-- **Past sessions across harnesses:** The bundled read-only helper discovers and reads transcripts from Claude Code (`~/.claude/projects/`), Codex (`~/.codex/sessions`, `$CODEX_HOME/sessions`, and custom `~/.codex*` folders such as work and personal profiles), Cursor transcripts, or any explicit file/folder path you pass.
+- **Past sessions across harnesses:** The skill discovers and reads transcripts from Claude Code (`~/.claude/projects/`), Codex (`~/.codex/sessions`, `$CODEX_HOME/sessions`, and custom `~/.codex*` folders such as work and personal profiles), and Cursor transcripts (strictly read-only).
 - **Nearest-app scoping, deduplication, and override checks:** Every suggested candidate uses hierarchical nearest-app placement, shows scope choices (`global` vs. owning app/project folder), `## Category`, backticked `kebab-case` subject, concise rule text, and brief provenance (session/turn), while checking against existing resolved expectations (including your global file) to skip duplicates and flag potential overrides.
 - **Explicit accept/reject and scope confirmation required:** Suggestions are strictly read-only — nothing is ever written to your global or project `EXPECTATIONS.md` files until you explicitly accept specific candidates and confirm their scope.
 
@@ -224,7 +175,7 @@ For flat packages, keep most rules in the root `EXPECTATIONS.md` grouped under `
 
 ## Updating
 
-`expectations-ctl` exposes only lifecycle management commands: `install`, `uninstall`, `status`, and `update`.
+`expectations-ctl` exposes only setup lifecycle commands: `install`, `update`, and `uninstall`.
 
 ```sh
 # Check current vs. latest without modifying files

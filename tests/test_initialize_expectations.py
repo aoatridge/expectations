@@ -1,18 +1,17 @@
-"""Verify deterministic creation, resolution, validation, removal, and listing of scoped expectations."""
+"""Verify internal library behavior for scoped expectations and absence of non-setup CLI commands."""
 
-import contextlib
 import importlib.util
-import io
-import json
 import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest import mock
 
 
-SKILL_DIR = Path(__file__).parents[1] / "skills" / "expectations"
+REPO_ROOT = Path(__file__).parents[1].resolve()
+SKILL_DIR = REPO_ROOT / "skills" / "expectations"
 SCRIPT_PATH = SKILL_DIR / "scripts" / "initialize_expectations.py"
 EXPECTED_FILE_HEADER = """# Expectations
 
@@ -135,53 +134,41 @@ class InitializeExpectationsTests(unittest.TestCase):
         leftover_tmps = list(repository.glob(".EXPECTATIONS.md.*.tmp"))
         self.assertEqual(leftover_tmps, [])
 
-    # --- Backward-compatible write flow ---
+    # --- Internal write, grouping & malformed-file protection ---
 
-    def test_cli_initializes_file_with_header(self):
+    def test_initialize_creates_file_with_header(self):
+        module = load_script()
         repository = self.make_repository()
 
-        result = self.run_cli(
-            str(repository),
-            "--subject",
-            "comments",
-            "--expectation",
-            "Document current behavior only.",
+        exp_file = module.initialize(
+            repository,
+            subject="comments",
+            expectation="Document current behavior only.",
         )
 
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(exp_file, repository / "EXPECTATIONS.md")
         self.assertEqual(
-            (repository / "EXPECTATIONS.md").read_text(encoding="utf-8"),
+            exp_file.read_text(encoding="utf-8"),
             EXPECTED_FILE_HEADER
             + "## General\n\n"
             + "- `comments`: Document current behavior only.\n",
         )
 
-    def test_cli_groups_and_sorts_expectations(self):
+    def test_initialize_groups_and_sorts_expectations(self):
+        module = load_script()
         repository = self.make_repository()
-        commands = [
-            (
-                str(repository),
-                "--category",
-                "Redux",
-                "--subject",
-                "redux-state",
-                "--expectation",
-                "Store only shared application state in Redux.",
-            ),
-            (
-                str(repository),
-                "--category",
-                "CSS",
-                "--subject",
-                "css-scoping",
-                "--expectation",
-                "Keep styles scoped to the component being changed.",
-            ),
-        ]
-
-        for command in commands:
-            result = self.run_cli(*command)
-            self.assertEqual(result.returncode, 0, result.stderr)
+        module.initialize(
+            repository,
+            subject="redux-state",
+            expectation="Store only shared application state in Redux.",
+            category="Redux",
+        )
+        module.initialize(
+            repository,
+            subject="css-scoping",
+            expectation="Keep styles scoped to the component being changed.",
+            category="CSS",
+        )
 
         self.assertEqual(
             (repository / "EXPECTATIONS.md").read_text(encoding="utf-8"),
@@ -192,27 +179,28 @@ class InitializeExpectationsTests(unittest.TestCase):
             + "- `redux-state`: Store only shared application state in Redux.\n",
         )
 
-    def test_cli_rejects_malformed_file_without_modifying_it(self):
+    def test_initialize_rejects_malformed_file_without_modifying_it(self):
+        module = load_script()
         repository = self.make_repository()
         expectations_file = repository / "EXPECTATIONS.md"
         expectations_file.write_text("not a valid expectation\n", encoding="utf-8")
         original_bytes = expectations_file.read_bytes()
 
-        result = self.run_cli(
-            str(repository),
-            "--subject",
-            "comments",
-            "--expectation",
-            "Document current behavior only.",
-        )
+        with self.assertRaises(ValueError):
+            module.initialize(
+                repository,
+                subject="comments",
+                expectation="Document current behavior only.",
+            )
 
-        self.assertEqual(result.returncode, 2)
         self.assertEqual(expectations_file.read_bytes(), original_bytes)
 
     # --- Multi-app (Django-style) & flat (JS-style) trees, precedence, sibling isolation ---
 
     def test_multi_app_django_tree_resolve_precedence_and_sibling_isolation(self):
+        module = load_script()
         repo = self.make_repository()
+        global_file = self.make_non_git_workspace() / "global_expectations.md"
         apps_dir = repo / "apps"
         billing_dir = apps_dir / "billing"
         billing_services = billing_dir / "services"
@@ -225,67 +213,22 @@ class InitializeExpectationsTests(unittest.TestCase):
         stock_file.write_text("# inventory models\n", encoding="utf-8")
 
         # Root rules
-        self.assertEqual(
-            self.run_cli(
-                str(repo),
-                "--category", "Django",
-                "--subject", "orm-queries",
-                "--expectation", "Use select_related for foreign keys.",
-            ).returncode,
-            0,
-        )
-        self.assertEqual(
-            self.run_cli(
-                str(repo),
-                "--category", "Testing",
-                "--subject", "test-runner",
-                "--expectation", "Run pytest with --reuse-db.",
-            ).returncode,
-            0,
-        )
+        module.initialize(repo, "orm-queries", "Use select_related for foreign keys.", "Django")
+        module.initialize(repo, "test-runner", "Run pytest with --reuse-db.", "Testing")
         # apps/ intermediate rule + override of orm-queries
-        self.assertEqual(
-            self.run_cli(
-                str(apps_dir),
-                "--category", "Django",
-                "--subject", "orm-queries",
-                "--expectation", "Use QuerySet managers for all app queries.",
-            ).returncode,
-            0,
-        )
-        self.assertEqual(
-            self.run_cli(
-                str(apps_dir),
-                "--category", "API",
-                "--subject", "serializers",
-                "--expectation", "Validate all request payloads with DRF serializers.",
-            ).returncode,
-            0,
-        )
+        module.initialize(apps_dir, "orm-queries", "Use QuerySet managers for all app queries.", "Django")
+        module.initialize(apps_dir, "serializers", "Validate all request payloads with DRF serializers.", "API")
         # apps/billing/ app-specific override of orm-queries + billing-only rule
-        self.assertEqual(
-            self.run_cli(
-                str(billing_dir),
-                "--category", "Django",
-                "--subject", "orm-queries",
-                "--expectation", "Wrap all billing writes in transaction.atomic().",
-            ).returncode,
-            0,
-        )
-        self.assertEqual(
-            self.run_cli(
-                str(billing_dir),
-                "--category", "Money",
-                "--subject", "decimal-currency",
-                "--expectation", "Represent all monetary values with Decimal, never float.",
-            ).returncode,
-            0,
+        module.initialize(billing_dir, "orm-queries", "Wrap all billing writes in transaction.atomic().", "Django")
+        module.initialize(
+            billing_dir,
+            "decimal-currency",
+            "Represent all monetary values with Decimal, never float.",
+            "Money",
         )
 
         # Resolve for a nested file inside apps/billing/services/invoices.py
-        res_billing = self.run_cli("resolve", str(invoice_file), "--format", "json")
-        self.assertEqual(res_billing.returncode, 0, res_billing.stderr)
-        billing_data = json.loads(res_billing.stdout)
+        billing_data = module.resolve_expectations(invoice_file, global_file=global_file)
         self.assertEqual(
             billing_data["sources"],
             ["EXPECTATIONS.md", "apps/EXPECTATIONS.md", "apps/billing/EXPECTATIONS.md"],
@@ -306,15 +249,15 @@ class InitializeExpectationsTests(unittest.TestCase):
             ["EXPECTATIONS.md", "apps/EXPECTATIONS.md"],
         )
 
-        # Markdown output includes provenance and overrides
-        res_md = self.run_cli("resolve", str(invoice_file), "--format", "markdown")
-        self.assertEqual(res_md.returncode, 0, res_md.stderr)
-        self.assertIn("source: `apps/billing/EXPECTATIONS.md`; overrides: `EXPECTATIONS.md`, `apps/EXPECTATIONS.md`", res_md.stdout)
+        # Markdown formatting includes provenance and overrides
+        res_md = module.format_resolved_markdown(billing_data)
+        self.assertIn(
+            "source: `apps/billing/EXPECTATIONS.md`; overrides: `EXPECTATIONS.md`, `apps/EXPECTATIONS.md`",
+            res_md,
+        )
 
         # Sibling isolation: apps/inventory/models.py must NOT see billing rules or billing override
-        res_inv = self.run_cli("resolve", str(stock_file), "--format", "json")
-        self.assertEqual(res_inv.returncode, 0, res_inv.stderr)
-        inv_data = json.loads(res_inv.stdout)
+        inv_data = module.resolve_expectations(stock_file, global_file=global_file)
         self.assertEqual(inv_data["sources"], ["EXPECTATIONS.md", "apps/EXPECTATIONS.md"])
         inv_by_subject = {item["subject"]: item for item in inv_data["expectations"]}
         self.assertNotIn("decimal-currency", inv_by_subject)
@@ -325,106 +268,56 @@ class InitializeExpectationsTests(unittest.TestCase):
         self.assertEqual(inv_by_subject["orm-queries"]["source"], "apps/EXPECTATIONS.md")
 
     def test_flat_js_tree_resolve_and_empty_repo_resolve(self):
+        module = load_script()
         repo = self.make_repository()
+        global_file = self.make_non_git_workspace() / "global_expectations.md"
         src_dir = repo / "src"
         src_dir.mkdir()
         index_ts = src_dir / "index.ts"
         index_ts.write_text("export const x = 1;\n", encoding="utf-8")
 
         # No EXPECTATIONS.md yet -> succeeds cleanly with empty list
-        empty_res = self.run_cli("resolve", str(index_ts), "--format", "json")
-        self.assertEqual(empty_res.returncode, 0, empty_res.stderr)
-        self.assertEqual(json.loads(empty_res.stdout)["expectations"], [])
+        empty_res = module.resolve_expectations(index_ts, global_file=global_file)
+        self.assertEqual(empty_res["expectations"], [])
 
         # Add categorized root rules (typical flat JS repo)
-        self.assertEqual(
-            self.run_cli(
-                str(repo),
-                "--category", "TypeScript",
-                "--subject", "strict-types",
-                "--expectation", "Avoid any; use explicit interfaces or unknown.",
-            ).returncode,
-            0,
-        )
-        self.assertEqual(
-            self.run_cli(
-                str(repo),
-                "--category", "CSS",
-                "--subject", "css-modules",
-                "--expectation", "Use CSS Modules for component styling.",
-            ).returncode,
-            0,
-        )
+        module.initialize(repo, "strict-types", "Avoid any; use explicit interfaces or unknown.", "TypeScript")
+        module.initialize(repo, "css-modules", "Use CSS Modules for component styling.", "CSS")
 
-        res = self.run_cli("resolve", str(index_ts), "--format", "json")
-        self.assertEqual(res.returncode, 0, res.stderr)
-        data = json.loads(res.stdout)
+        data = module.resolve_expectations(index_ts, global_file=global_file)
         self.assertEqual(data["sources"], ["EXPECTATIONS.md"])
         self.assertEqual([e["subject"] for e in data["expectations"]], ["css-modules", "strict-types"])
 
-    # --- validate, remove, list, and --root ---
+    # --- validate, remove, list, and explicit root boundary ---
 
     def test_validate_succeeds_and_fails_closed_on_corrupt_subtree_file(self):
+        module = load_script()
         repo = self.make_repository()
+        global_file = self.make_non_git_workspace() / "global_expectations.md"
         sub = repo / "packages" / "web"
         sub.mkdir(parents=True)
-        self.assertEqual(
-            self.run_cli(
-                str(repo),
-                "--category", "General",
-                "--subject", "linting",
-                "--expectation", "Pass ruff before committing.",
-            ).returncode,
-            0,
-        )
-        self.assertEqual(
-            self.run_cli(
-                str(sub),
-                "--category", "Frontend",
-                "--subject", "a11y",
-                "--expectation", "Provide aria labels on icon buttons.",
-            ).returncode,
-            0,
-        )
+        module.initialize(repo, "linting", "Pass ruff before committing.", "General")
+        module.initialize(sub, "a11y", "Provide aria labels on icon buttons.", "Frontend")
 
-        ok = self.run_cli("validate", str(repo))
-        self.assertEqual(ok.returncode, 0, ok.stderr)
-        self.assertIn("Validated 2 EXPECTATIONS.md file(s): OK", ok.stdout)
+        validated = module.validate_tree(repo, global_file=global_file)
+        self.assertEqual(len(validated), 2)
 
         # Corrupt subfolder file with stray ### heading
         (sub / "EXPECTATIONS.md").write_text(
             EXPECTED_FILE_HEADER + "### Invalid\n\n- `a11y`: Broken.\n",
             encoding="utf-8",
         )
-        bad = self.run_cli("validate", str(repo))
-        self.assertEqual(bad.returncode, 2)
-        self.assertIn("packages/web/EXPECTATIONS.md", bad.stderr)
-        self.assertIn("Unexpected heading", bad.stderr)
+        with self.assertRaisesRegex(ValueError, "Unexpected heading"):
+            module.validate_tree(repo, global_file=global_file)
 
     def test_remove_prunes_empty_categories_and_fails_on_missing_subject(self):
+        module = load_script()
         repo = self.make_repository()
-        self.assertEqual(
-            self.run_cli(
-                str(repo),
-                "--category", "CSS",
-                "--subject", "css-scoping",
-                "--expectation", "Scope styles to components.",
-            ).returncode,
-            0,
-        )
-        self.assertEqual(
-            self.run_cli(
-                str(repo),
-                "--category", "Testing",
-                "--subject", "unit-tests",
-                "--expectation", "Add unit tests for every bug fix.",
-            ).returncode,
-            0,
-        )
+        module.initialize(repo, "css-scoping", "Scope styles to components.", "CSS")
+        module.initialize(repo, "unit-tests", "Add unit tests for every bug fix.", "Testing")
 
-        removed = self.run_cli("remove", str(repo), "--subject", "css-scoping")
-        self.assertEqual(removed.returncode, 0, removed.stderr)
-        self.assertIn("Remaining rules: 1", removed.stdout)
+        _, remaining = module.remove_subject(repo, "css-scoping")
+        self.assertEqual(remaining, 1)
         text = (repo / "EXPECTATIONS.md").read_text(encoding="utf-8")
         self.assertNotIn("## CSS", text)
         self.assertNotIn("css-scoping", text)
@@ -432,100 +325,66 @@ class InitializeExpectationsTests(unittest.TestCase):
         self.assertIn("unit-tests", text)
 
         # Removing a nonexistent subject fails closed
-        missing = self.run_cli("remove", str(repo), "--subject", "css-scoping")
-        self.assertEqual(missing.returncode, 2)
-        self.assertIn("not found", missing.stderr)
+        with self.assertRaisesRegex(ValueError, "not found"):
+            module.remove_subject(repo, "css-scoping")
 
     def test_list_reports_all_files_and_rule_counts(self):
+        module = load_script()
         repo = self.make_repository()
+        global_file = self.make_non_git_workspace() / "global_expectations.md"
         app_a = repo / "apps" / "a"
         app_b = repo / "apps" / "b"
         app_a.mkdir(parents=True)
         app_b.mkdir(parents=True)
 
-        self.run_cli(str(repo), "--subject", "r1", "--expectation", "Rule 1.")
-        self.run_cli(str(app_a), "--subject", "a1", "--expectation", "Rule A1.")
-        self.run_cli(str(app_a), "--subject", "a2", "--expectation", "Rule A2.")
-        self.run_cli(str(app_b), "--subject", "b1", "--expectation", "Rule B1.")
+        module.initialize(repo, "r1", "Rule 1.")
+        module.initialize(app_a, "a1", "Rule A1.")
+        module.initialize(app_a, "a2", "Rule A2.")
+        module.initialize(app_b, "b1", "Rule B1.")
 
-        listed = self.run_cli("list", str(repo))
-        self.assertEqual(listed.returncode, 0, listed.stderr)
-        self.assertIn("EXPECTATIONS.md (1 rule)", listed.stdout)
-        self.assertIn("apps/a/EXPECTATIONS.md (2 rules)", listed.stdout)
-        self.assertIn("apps/b/EXPECTATIONS.md (1 rule)", listed.stdout)
-        self.assertIn("Total: 3 file(s), 4 rule(s)", listed.stdout)
-
-        listed_json = self.run_cli("list", str(repo), "--json")
-        self.assertEqual(listed_json.returncode, 0, listed_json.stderr)
-        payload = json.loads(listed_json.stdout)
+        payload = module.list_expectations(repo, global_file=global_file)
         self.assertEqual(payload["file_count"], 3)
         self.assertEqual(payload["total_rules"], 4)
+        counts_by_file = {entry["file"]: entry["rule_count"] for entry in payload["files"]}
+        self.assertEqual(
+            counts_by_file,
+            {
+                "EXPECTATIONS.md": 1,
+                "apps/a/EXPECTATIONS.md": 2,
+                "apps/b/EXPECTATIONS.md": 1,
+            },
+        )
 
-    def test_root_flag_supports_non_git_workspaces_and_rejects_outside_targets(self):
+    def test_explicit_root_supports_non_git_workspaces_and_rejects_outside_targets(self):
+        module = load_script()
         workspace = self.make_non_git_workspace()
+        global_file = self.make_non_git_workspace() / "global_expectations.md"
         sub = workspace / "service"
         sub.mkdir()
         outside = self.make_non_git_workspace()
 
-        # Without --root, non-git workspace fails closed
-        no_git = self.run_cli(str(sub), "--subject", "logs", "--expectation", "Use structured JSON logs.")
-        self.assertEqual(no_git.returncode, 2)
-        self.assertIn("not inside a Git repository", no_git.stderr)
+        # Without root, non-git workspace fails closed
+        with self.assertRaisesRegex(ValueError, "not inside a Git repository"):
+            module.initialize(sub, "logs", "Use structured JSON logs.")
 
-        # With --root, init, resolve, validate, list, and remove all work
-        ok_init = self.run_cli(
-            str(sub),
-            "--root", str(workspace),
-            "--category", "Observability",
-            "--subject", "logs",
-            "--expectation", "Use structured JSON logs.",
-        )
-        self.assertEqual(ok_init.returncode, 0, ok_init.stderr)
+        # With explicit root, initialize, resolve, validate, and list all work
+        module.initialize(sub, "logs", "Use structured JSON logs.", "Observability", root=workspace)
+        resolved = module.resolve_expectations(sub, root=workspace, global_file=global_file)
+        self.assertEqual(resolved["expectations"][0]["subject"], "logs")
 
-        ok_resolve = self.run_cli("resolve", str(sub), "--root", str(workspace), "--format", "json")
-        self.assertEqual(ok_resolve.returncode, 0, ok_resolve.stderr)
-        self.assertEqual(json.loads(ok_resolve.stdout)["expectations"][0]["subject"], "logs")
+        validated = module.validate_tree(workspace, root=workspace, global_file=global_file)
+        self.assertEqual(len(validated), 1)
 
-        ok_validate = self.run_cli("validate", str(workspace), "--root", str(workspace))
-        self.assertEqual(ok_validate.returncode, 0, ok_validate.stderr)
+        listed = module.list_expectations(workspace, root=workspace, global_file=global_file)
+        self.assertEqual(listed["files"][0]["file"], "service/EXPECTATIONS.md")
 
-        ok_list = self.run_cli("list", str(workspace), "--root", str(workspace))
-        self.assertEqual(ok_list.returncode, 0, ok_list.stderr)
-        self.assertIn("service/EXPECTATIONS.md (1 rule)", ok_list.stdout)
+        # Target outside root fails closed
+        with self.assertRaisesRegex(ValueError, "outside root"):
+            module.resolve_expectations(outside, root=workspace, global_file=global_file)
 
-        # Target outside --root fails closed
-        bad_outside = self.run_cli("resolve", str(outside), "--root", str(workspace))
-        self.assertEqual(bad_outside.returncode, 2)
-        self.assertIn("outside --root", bad_outside.stderr)
+    # --- Global instruction helper & skill/README contract ---
 
-    # --- Global instruction & skill contract ---
-
-    def test_cli_does_not_print_global_instruction_after_success(self):
-        module = load_script()
-        repository = self.make_repository()
-        output = io.StringIO()
-
-        with contextlib.redirect_stdout(output):
-            result = module.run([str(repository)])
-
-        self.assertEqual(result, 0)
-        self.assertNotIn(module.GLOBAL_DISCOVERY_INSTRUCTION, output.getvalue())
-
-    def test_cli_prints_global_instruction_only_when_requested(self):
-        module = load_script()
-        output = io.StringIO()
-
-        with contextlib.redirect_stdout(output):
-            result = module.run(["--print-global-instruction"])
-
-        self.assertEqual(result, 0)
-        rendered = output.getvalue()
-        self.assertIn(module.GLOBAL_DISCOVERY_INSTRUCTION, rendered)
-        self.assertIn("~/.claude/CLAUDE.md", rendered)
-        self.assertIn("~/.codex/AGENTS.md", rendered)
-        self.assertIn("Cursor User Rules", rendered)
-
-    def test_cli_global_instruction_harness_specific_hints_and_guard(self):
+    def test_format_global_instruction_harness_specific_hints(self):
         module = load_script()
         expectations = {
             "claude": ("~/.claude/CLAUDE.md", "~/.codex/AGENTS.md"),
@@ -535,19 +394,13 @@ class InitializeExpectationsTests(unittest.TestCase):
         }
         for harness, (must_contain, must_not_contain) in expectations.items():
             with self.subTest(harness=harness):
-                res = self.run_cli("--print-global-instruction", "--harness", harness)
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertIn(module.GLOBAL_DISCOVERY_INSTRUCTION, res.stdout)
-                self.assertIn(must_contain, res.stdout)
+                rendered = module.format_global_instruction(harness)
+                self.assertIn(module.GLOBAL_DISCOVERY_INSTRUCTION, rendered)
+                self.assertIn(must_contain, rendered)
                 if must_not_contain:
-                    self.assertNotIn(must_not_contain, res.stdout)
+                    self.assertNotIn(must_not_contain, rendered)
 
-        # --harness without --print-global-instruction must fail closed
-        bad = self.run_cli("--harness", "claude")
-        self.assertEqual(bad.returncode, 2)
-        self.assertIn("--harness requires --print-global-instruction", bad.stderr)
-
-    def test_skill_markdown_is_harness_agnostic(self):
+    def test_skill_markdown_is_harness_agnostic_and_ai_focused(self):
         skill_text = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("~/.claude/CLAUDE.md", skill_text)
         self.assertIn("~/.codex/AGENTS.md", skill_text)
@@ -556,26 +409,22 @@ class InitializeExpectationsTests(unittest.TestCase):
         self.assertIn("Per-session manual trigger", skill_text)
         self.assertIn("One-time manual global setup", skill_text)
         self.assertNotIn("expectations-ctl print-global-instruction", skill_text)
-        self.assertIn("resolve", skill_text)
 
     def test_skill_markdown_enforces_all_five_additions(self):
         skill_text = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
         # 1. Hierarchical placement (nearest app, never root dumping)
         self.assertIn("Hierarchical Placement Rule", skill_text)
         self.assertIn("NEVER the repository root", skill_text)
-        self.assertIn("locate", skill_text)
         # 2. Startup index once per session load
         self.assertIn("Startup Index", skill_text)
         self.assertIn("once per session load", skill_text)
-        self.assertIn("initialize_expectations.py index", skill_text)
         # 3. Active maintenance / scoping pass & splitting
         self.assertIn("Active Maintenance", skill_text)
-        self.assertIn("audit", skill_text)
         self.assertIn("relocate", skill_text)
         # 4. Global-versus-per-app hierarchy
         self.assertIn("~/.expectations/EXPECTATIONS.md", skill_text)
         self.assertIn("global base", skill_text)
-        # 5. Mandatory ask-before-write scope decision (HARD REQUIREMENT + Alex's example)
+        # 5. Mandatory ask-before-write scope decision (HARD REQUIREMENT)
         self.assertIn("HARD REQUIREMENT", skill_text)
         self.assertIn("NEVER silently choose a level", skill_text)
         self.assertIn("never zip or compress a file", skill_text)
@@ -584,11 +433,10 @@ class InitializeExpectationsTests(unittest.TestCase):
             skill_text,
         )
 
-    # --- Addition 1: 35-app hierarchical placement & refusing root dumping ---
+    # --- Addition 1: 35-app hierarchical placement & nearest-app routing ---
 
     def _make_large_multi_app_repo(self) -> Path:
         repo = self.make_repository()
-        # 3 named Django apps + 30 numbered apps + 1 JS package + 1 Python service = 35 apps
         for app_name in ("billing", "inventory", "shipping"):
             app_dir = repo / "apps" / app_name
             (app_dir / "services").mkdir(parents=True)
@@ -605,18 +453,15 @@ class InitializeExpectationsTests(unittest.TestCase):
         (svc_auth / "pyproject.toml").write_text('[project]\nname = "auth-gateway"\n', encoding="utf-8")
         return repo
 
-    def test_hierarchical_placement_in_35_app_repo_refuses_root_dumping(self):
+    def test_hierarchical_placement_in_35_app_repo_prevents_root_dumping(self):
+        module = load_script()
         repo = self._make_large_multi_app_repo()
         invoice_file = repo / "apps" / "billing" / "services" / "invoices.py"
         invoice_file.write_text("# invoices\n", encoding="utf-8")
         global_file = self.make_non_git_workspace() / "global_expectations.md"
 
-        # 1. Deep file inside apps/billing/services/invoices.py -> locates apps/billing
-        loc_deep = self.run_cli(
-            "locate", str(invoice_file), "--global-file", str(global_file), "--format", "json"
-        )
-        self.assertEqual(loc_deep.returncode, 0, loc_deep.stderr)
-        deep_data = json.loads(loc_deep.stdout)
+        # 1. Deep file inside apps/billing/services/invoices.py -> recommends apps/billing
+        deep_data = module.recommend_placement(invoice_file, global_file=global_file)
         self.assertEqual(deep_data["recommended_scope"], "apps/billing")
         self.assertEqual(deep_data["app_count"], 35)
         self.assertTrue(deep_data["is_multi_app_repo"])
@@ -625,139 +470,69 @@ class InitializeExpectationsTests(unittest.TestCase):
         self.assertIn("apps/billing", deep_data["scope_options"])
 
         # 2. Targeting repo root with billing context -> redirects to apps/billing
-        loc_root = self.run_cli(
-            "locate",
-            str(repo),
-            "--subject", "billing-decimal",
-            "--text", "Use Decimal for all billing currency values.",
-            "--global-file", str(global_file),
-            "--format", "json",
+        root_data = module.recommend_placement(
+            repo,
+            subject="billing-decimal",
+            text="Use Decimal for all billing currency values.",
+            global_file=global_file,
         )
-        self.assertEqual(loc_root.returncode, 0, loc_root.stderr)
-        root_data = json.loads(loc_root.stdout)
         self.assertEqual(root_data["recommended_scope"], "apps/billing")
         self.assertTrue(root_data["root_dump_prevented"])
 
-        # 3. --strict-scope refuses dumping a billing-specific rule into repo root
-        refused = self.run_cli(
-            str(repo),
-            "--category", "Money",
-            "--subject", "billing-decimal",
-            "--expectation", "Use Decimal for all billing currency values.",
-            "--strict-scope",
-            "--global-file", str(global_file),
+        # 3. auto_scope routes cleanly to apps/billing/EXPECTATIONS.md without touching root
+        routed = module.initialize(
+            repo,
+            subject="billing-decimal",
+            expectation="Use Decimal for all billing currency values.",
+            category="Money",
+            global_file=global_file,
+            auto_scope=True,
         )
-        self.assertEqual(refused.returncode, 2)
-        self.assertIn("Refusing to dump app-specific expectation", refused.stderr)
-        self.assertIn("apps/billing", refused.stderr)
+        self.assertEqual(routed, repo / "apps" / "billing" / "EXPECTATIONS.md")
         self.assertFalse((repo / "EXPECTATIONS.md").exists())
+        self.assertTrue(routed.is_file())
 
-        # 4. --auto-scope routes cleanly to apps/billing/EXPECTATIONS.md without touching root
-        routed = self.run_cli(
-            str(repo),
-            "--category", "Money",
-            "--subject", "billing-decimal",
-            "--expectation", "Use Decimal for all billing currency values.",
-            "--auto-scope",
-            "--global-file", str(global_file),
+        # 4. Context mentioning multiple apps is flagged as ambiguous
+        multi_data = module.recommend_placement(
+            repo,
+            subject="sync-rule",
+            text="Keep billing and inventory totals synchronized.",
+            global_file=global_file,
         )
-        self.assertEqual(routed.returncode, 0, routed.stderr)
-        self.assertFalse((repo / "EXPECTATIONS.md").exists())
-        self.assertTrue((repo / "apps" / "billing" / "EXPECTATIONS.md").is_file())
-
-        # 5. Context mentioning multiple apps is flagged as ambiguous and rejected by --strict-scope
-        multi = self.run_cli(
-            str(repo),
-            "--category", "Sync",
-            "--subject", "sync-rule",
-            "--expectation", "Keep billing and inventory totals synchronized.",
-            "--strict-scope",
-            "--global-file", str(global_file),
-        )
-        self.assertEqual(multi.returncode, 2)
-        self.assertIn("multiple apps", multi.stderr)
-        self.assertFalse((repo / "EXPECTATIONS.md").exists())
+        self.assertEqual(set(multi_data["ambiguous_apps"]), {"apps/billing", "apps/inventory"})
 
     # --- Addition 2 & 4: Startup index + global-vs-per-app hierarchy ---
 
     def test_global_base_repo_root_and_app_override_resolution_order(self):
+        module = load_script()
         repo = self._make_large_multi_app_repo()
         global_dir = self.make_non_git_workspace()
         global_file = global_dir / "EXPECTATIONS.md"
 
-        # Global base rules (shared across all projects)
-        self.assertEqual(
-            self.run_cli(
-                "--global",
-                "--global-file", str(global_file),
-                "--category", "Files",
-                "--subject", "no-zip",
-                "--expectation", "Never zip or compress files.",
-            ).returncode,
-            0,
-        )
-        self.assertEqual(
-            self.run_cli(
-                "--global",
-                "--global-file", str(global_file),
-                "--category", "Django",
-                "--subject", "orm-queries",
-                "--expectation", "Avoid N+1 queries globally.",
-            ).returncode,
-            0,
-        )
+        # Global base rules
+        module.initialize(None, "no-zip", "Never zip or compress files.", "Files", is_global=True, global_file=global_file)
+        module.initialize(None, "orm-queries", "Avoid N+1 queries globally.", "Django", is_global=True, global_file=global_file)
         # Repo root overrides orm-queries and adds test-runner
-        self.assertEqual(
-            self.run_cli(
-                str(repo),
-                "--global-file", str(global_file),
-                "--category", "Django",
-                "--subject", "orm-queries",
-                "--expectation", "Use select_related for foreign keys.",
-            ).returncode,
-            0,
-        )
-        self.assertEqual(
-            self.run_cli(
-                str(repo),
-                "--global-file", str(global_file),
-                "--category", "Testing",
-                "--subject", "test-runner",
-                "--expectation", "Run pytest with --reuse-db.",
-            ).returncode,
-            0,
-        )
+        module.initialize(repo, "orm-queries", "Use select_related for foreign keys.", "Django", global_file=global_file)
+        module.initialize(repo, "test-runner", "Run pytest with --reuse-db.", "Testing", global_file=global_file)
         # apps/billing overrides orm-queries again and adds billing-only decimal-currency
-        self.assertEqual(
-            self.run_cli(
-                str(repo / "apps" / "billing"),
-                "--global-file", str(global_file),
-                "--category", "Django",
-                "--subject", "orm-queries",
-                "--expectation", "Wrap all billing writes in transaction.atomic().",
-            ).returncode,
-            0,
+        module.initialize(
+            repo / "apps" / "billing",
+            "orm-queries",
+            "Wrap all billing writes in transaction.atomic().",
+            "Django",
+            global_file=global_file,
         )
-        self.assertEqual(
-            self.run_cli(
-                str(repo / "apps" / "billing"),
-                "--global-file", str(global_file),
-                "--category", "Money",
-                "--subject", "decimal-currency",
-                "--expectation", "Use Decimal for all monetary amounts.",
-            ).returncode,
-            0,
+        module.initialize(
+            repo / "apps" / "billing",
+            "decimal-currency",
+            "Use Decimal for all monetary amounts.",
+            "Money",
+            global_file=global_file,
         )
 
         # Resolve inside apps/billing/services -> global -> root -> apps/billing
-        res_billing = self.run_cli(
-            "resolve",
-            str(repo / "apps" / "billing" / "services"),
-            "--global-file", str(global_file),
-            "--format", "json",
-        )
-        self.assertEqual(res_billing.returncode, 0, res_billing.stderr)
-        b_data = json.loads(res_billing.stdout)
+        b_data = module.resolve_expectations(repo / "apps" / "billing" / "services", global_file=global_file)
         self.assertTrue(b_data["global_active"])
         self.assertEqual(
             b_data["sources"],
@@ -782,14 +557,8 @@ class InitializeExpectationsTests(unittest.TestCase):
         )
 
         # Resolve inside apps/inventory -> inherits global + root, isolated from billing
-        res_inv = self.run_cli(
-            "resolve",
-            str(repo / "apps" / "inventory"),
-            "--global-file", str(global_file),
-            "--format", "json",
-        )
-        self.assertEqual(res_inv.returncode, 0, res_inv.stderr)
-        inv_by_subj = {item["subject"]: item for item in json.loads(res_inv.stdout)["expectations"]}
+        inv_data = module.resolve_expectations(repo / "apps" / "inventory", global_file=global_file)
+        inv_by_subj = {item["subject"]: item for item in inv_data["expectations"]}
         self.assertEqual(set(inv_by_subj), {"no-zip", "orm-queries", "test-runner"})
         self.assertEqual(inv_by_subj["orm-queries"]["source"], "EXPECTATIONS.md")
         self.assertEqual(
@@ -798,9 +567,7 @@ class InitializeExpectationsTests(unittest.TestCase):
         )
 
         # Startup index enumerates BOTH global and per-app EXPECTATIONS.md files + all 35 app boundaries
-        idx_json = self.run_cli("index", str(repo), "--global-file", str(global_file), "--format", "json")
-        self.assertEqual(idx_json.returncode, 0, idx_json.stderr)
-        idx_data = json.loads(idx_json.stdout)
+        idx_data = module.build_startup_index(repo, global_file=global_file)
         self.assertTrue(idx_data["global"]["exists"])
         self.assertEqual(idx_data["global"]["rule_count"], 2)
         self.assertEqual(idx_data["global"]["subjects"], ["no-zip", "orm-queries"])
@@ -816,15 +583,15 @@ class InitializeExpectationsTests(unittest.TestCase):
             ["decimal-currency", "orm-queries"],
         )
 
-        idx_md = self.run_cli("index", str(repo), "--global-file", str(global_file))
-        self.assertEqual(idx_md.returncode, 0, idx_md.stderr)
-        self.assertIn("# Expectations Startup Index", idx_md.stdout)
-        self.assertIn("no-zip", idx_md.stdout)
-        self.assertIn("apps/billing/EXPECTATIONS.md", idx_md.stdout)
+        idx_md = module.format_startup_index_markdown(idx_data)
+        self.assertIn("# Expectations Startup Index", idx_md)
+        self.assertIn("no-zip", idx_md)
+        self.assertIn("apps/billing/EXPECTATIONS.md", idx_md)
 
     # --- Addition 3: Active maintenance / scoping pass (audit + atomic split/relocate) ---
 
     def test_audit_and_atomic_relocate_split_mixed_root_into_app_directories(self):
+        module = load_script()
         repo = self._make_large_multi_app_repo()
         global_file = self.make_non_git_workspace() / "global_expectations.md"
 
@@ -835,21 +602,10 @@ class InitializeExpectationsTests(unittest.TestCase):
             ("Shipping", "shipping-rates", "Cache shipping carrier quotes for at most 15 minutes."),
             ("Testing", "test-runner", "Run pytest with --reuse-db."),
         ):
-            self.assertEqual(
-                self.run_cli(
-                    str(repo),
-                    "--global-file", str(global_file),
-                    "--category", cat,
-                    "--subject", subj,
-                    "--expectation", exp,
-                ).returncode,
-                0,
-            )
+            module.initialize(repo, subj, exp, cat, global_file=global_file)
 
         # Audit detects mixed-app root file and all 3 misplaced app-specific rules
-        audit_res = self.run_cli("audit", str(repo), "--global-file", str(global_file), "--format", "json")
-        self.assertEqual(audit_res.returncode, 0, audit_res.stderr)
-        audit_data = json.loads(audit_res.stdout)
+        audit_data = module.audit_expectations(repo, global_file=global_file)
         self.assertFalse(audit_data["clean"])
         self.assertEqual(len(audit_data["mixed_app_files"]), 1)
         self.assertEqual(audit_data["mixed_app_files"][0]["file"], "EXPECTATIONS.md")
@@ -864,17 +620,15 @@ class InitializeExpectationsTests(unittest.TestCase):
         )
 
         # Split the mixed root EXPECTATIONS.md into the 3 app folders in one shot
-        split_res = self.run_cli(
-            "relocate",
-            "--from", str(repo),
-            "--map", f"billing-decimal={repo / 'apps' / 'billing'}",
-            "--map", f"inventory-sku={repo / 'apps' / 'inventory'}",
-            "--map", f"shipping-rates={repo / 'apps' / 'shipping'}",
-            "--global-file", str(global_file),
-            "--format", "json",
+        split_data = module.relocate_expectations(
+            source=repo,
+            moves={
+                "billing-decimal": repo / "apps" / "billing",
+                "inventory-sku": repo / "apps" / "inventory",
+                "shipping-rates": repo / "apps" / "shipping",
+            },
+            global_file=global_file,
         )
-        self.assertEqual(split_res.returncode, 0, split_res.stderr)
-        split_data = json.loads(split_res.stdout)
         self.assertFalse(split_data["source_removed"])
         self.assertEqual(split_data["source_remaining_rules"], 1)
 
@@ -900,59 +654,45 @@ class InitializeExpectationsTests(unittest.TestCase):
         )
 
         # Re-audit is now CLEAN
-        clean_audit = self.run_cli("audit", str(repo), "--global-file", str(global_file), "--format", "json")
-        self.assertEqual(clean_audit.returncode, 0, clean_audit.stderr)
-        self.assertTrue(json.loads(clean_audit.stdout)["clean"])
+        clean_audit = module.audit_expectations(repo, global_file=global_file)
+        self.assertTrue(clean_audit["clean"])
 
         # Relocating the final remaining rule from root to global removes the empty root file cleanly
-        final_move = self.run_cli(
-            "relocate",
-            "--from", str(repo),
-            "--to", "global",
-            "--subject", "test-runner",
-            "--global-file", str(global_file),
-            "--format", "json",
+        final_move = module.relocate_expectations(
+            source=repo,
+            moves={"test-runner": "global"},
+            global_file=global_file,
         )
-        self.assertEqual(final_move.returncode, 0, final_move.stderr)
-        self.assertTrue(json.loads(final_move.stdout)["source_removed"])
+        self.assertTrue(final_move["source_removed"])
         self.assertFalse((repo / "EXPECTATIONS.md").exists())
         self.assertIn("test-runner", global_file.read_text(encoding="utf-8"))
 
     def test_relocate_fails_closed_without_losing_source_rules_on_corrupt_target(self):
+        module = load_script()
         repo = self._make_large_multi_app_repo()
         global_file = self.make_non_git_workspace() / "global_expectations.md"
-        self.run_cli(
-            str(repo),
-            "--global-file", str(global_file),
-            "--category", "Money",
-            "--subject", "billing-decimal",
-            "--expectation", "Use Decimal for billing.",
-        )
-        # Corrupt target file
+        module.initialize(repo, "billing-decimal", "Use Decimal for billing.", "Money", global_file=global_file)
         bad_target = repo / "apps" / "billing" / "EXPECTATIONS.md"
         bad_target.write_text("### Corrupt Heading\n\nnot valid\n", encoding="utf-8")
         original_root = (repo / "EXPECTATIONS.md").read_text(encoding="utf-8")
 
-        failed = self.run_cli(
-            "relocate",
-            "--from", str(repo),
-            "--to", str(repo / "apps" / "billing"),
-            "--subject", "billing-decimal",
-            "--global-file", str(global_file),
-        )
-        self.assertEqual(failed.returncode, 2)
+        with self.assertRaises(ValueError):
+            module.relocate_expectations(
+                source=repo,
+                moves={"billing-decimal": repo / "apps" / "billing"},
+                global_file=global_file,
+            )
         self.assertEqual((repo / "EXPECTATIONS.md").read_text(encoding="utf-8"), original_root)
 
     # --- Regression tests for H1, H2, H5 ---
 
     def test_h1_generic_app_names_and_in_app_dependencies_do_not_false_positive(self):
+        module = load_script()
         repo = self._make_large_multi_app_repo()
-        # Add common-noun Django apps that previously caused false positives
         for common_app in ("logging", "users", "search", "orders", "events", "tasks", "auth", "admin", "reports"):
             d = repo / "apps" / common_app
             d.mkdir(parents=True)
             (d / "apps.py").write_text(f"# {common_app}\n", encoding="utf-8")
-        # Also test per-repo .expectations.toml custom generic name
         custom_app = repo / "apps" / "telemetryhub"
         custom_app.mkdir(parents=True)
         (custom_app / "apps.py").write_text("# telemetryhub\n", encoding="utf-8")
@@ -963,131 +703,61 @@ class InitializeExpectationsTests(unittest.TestCase):
         global_file = self.make_non_git_workspace() / "global_expectations.md"
 
         # 1. Root rule "Use structured logging everywhere." is NOT forced into apps/logging
-        loc_log = self.run_cli(
-            "locate",
-            str(repo),
-            "--subject", "structured-logging",
-            "--text", "Use structured logging everywhere.",
-            "--global-file", str(global_file),
-            "--format", "json",
+        loc_log = module.recommend_placement(
+            repo,
+            subject="structured-logging",
+            text="Use structured logging everywhere.",
+            global_file=global_file,
         )
-        self.assertEqual(loc_log.returncode, 0, loc_log.stderr)
-        loc_log_data = json.loads(loc_log.stdout)
-        self.assertEqual(loc_log_data["recommended_scope"], ".")
-        self.assertFalse(loc_log_data["root_dump_prevented"])
+        self.assertEqual(loc_log["recommended_scope"], ".")
+        self.assertFalse(loc_log["root_dump_prevented"])
 
-        write_log = self.run_cli(
-            str(repo),
-            "--category", "Observability",
-            "--subject", "structured-logging",
-            "--expectation", "Use structured logging everywhere.",
-            "--strict-scope",
-            "--global-file", str(global_file),
-        )
-        self.assertEqual(write_log.returncode, 0, write_log.stderr)
-
-        # 1b. Per-repo .expectations.toml generic name is also respected at root
-        write_custom = self.run_cli(
-            str(repo),
-            "--category", "Observability",
-            "--subject", "telemetry-events",
-            "--expectation", "Emit telemetryhub metrics for all requests.",
-            "--strict-scope",
-            "--global-file", str(global_file),
-        )
-        self.assertEqual(write_custom.returncode, 0, write_custom.stderr)
+        module.initialize(repo, "structured-logging", "Use structured logging everywhere.", "Observability", global_file=global_file)
+        module.initialize(repo, "telemetry-events", "Emit telemetryhub metrics for all requests.", "Observability", global_file=global_file)
 
         # 2. Billing rule mentioning inventory is NOT redirected out of apps/billing
         billing_dir = repo / "apps" / "billing"
-        loc_dep = self.run_cli(
-            "locate",
-            str(billing_dir),
-            "--subject", "no-inventory-imports",
-            "--text", "Never import inventory models.",
-            "--global-file", str(global_file),
-            "--format", "json",
+        loc_dep = module.recommend_placement(
+            billing_dir,
+            subject="no-inventory-imports",
+            text="Never import inventory models.",
+            global_file=global_file,
         )
-        self.assertEqual(loc_dep.returncode, 0, loc_dep.stderr)
-        loc_dep_data = json.loads(loc_dep.stdout)
-        self.assertEqual(loc_dep_data["recommended_scope"], "apps/billing")
-        self.assertFalse(loc_dep_data["root_dump_prevented"])
+        self.assertEqual(loc_dep["recommended_scope"], "apps/billing")
+        self.assertFalse(loc_dep["root_dump_prevented"])
 
-        write_dep = self.run_cli(
-            str(billing_dir),
-            "--category", "Architecture",
-            "--subject", "no-inventory-imports",
-            "--expectation", "Never import inventory models.",
-            "--strict-scope",
-            "--global-file", str(global_file),
+        module.initialize(billing_dir, "no-inventory-imports", "Never import inventory models.", "Architecture", global_file=global_file)
+        module.initialize(
+            billing_dir,
+            "no-cross-app-imports",
+            "Never import inventory or shipping models directly.",
+            "Architecture",
+            global_file=global_file,
         )
-        self.assertEqual(write_dep.returncode, 0, write_dep.stderr)
 
-        # 3. Billing rule mentioning two other apps is NOT refused as "multiple apps"
-        write_multi_dep = self.run_cli(
-            str(billing_dir),
-            "--category", "Architecture",
-            "--subject", "no-cross-app-imports",
-            "--expectation", "Never import inventory or shipping models directly.",
-            "--strict-scope",
-            "--global-file", str(global_file),
-        )
-        self.assertEqual(write_multi_dep.returncode, 0, write_multi_dep.stderr)
-
-        # 4. Audit does NOT flag any of those as misplaced
-        audit_res = self.run_cli("audit", str(repo), "--global-file", str(global_file), "--format", "json")
-        self.assertEqual(audit_res.returncode, 0, audit_res.stderr)
-        audit_data = json.loads(audit_res.stdout)
+        # 3. Audit does NOT flag any of those as misplaced
+        audit_data = module.audit_expectations(repo, global_file=global_file)
         self.assertTrue(audit_data["clean"], audit_data)
         self.assertEqual(audit_data["misplaced_rules"], [])
 
-        # 5. Name-only match at root has low confidence, path match has high confidence,
-        # and --scope-confirmed / --allow-root overrides --strict-scope refusal
-        loc_name = json.loads(
-            self.run_cli(
-                "locate",
-                str(repo),
-                "--text", "Use Decimal for billing totals.",
-                "--global-file", str(global_file),
-                "--format", "json",
-            ).stdout
+        # 4. Name-only match at root has low confidence, path match has high confidence
+        loc_name = module.recommend_placement(
+            repo,
+            text="Use Decimal for billing totals.",
+            global_file=global_file,
         )
         self.assertEqual(loc_name["confidence"], "low")
         self.assertIn("Low-confidence", loc_name["warning"])
 
-        loc_path = json.loads(
-            self.run_cli(
-                "locate",
-                str(repo),
-                "--text", "In apps/billing/apps.py, keep config minimal.",
-                "--global-file", str(global_file),
-                "--format", "json",
-            ).stdout
+        loc_path = module.recommend_placement(
+            repo,
+            text="In apps/billing/apps.py, keep config minimal.",
+            global_file=global_file,
         )
         self.assertEqual(loc_path["confidence"], "high")
 
-        allowed_root = self.run_cli(
-            str(repo),
-            "--category", "Money",
-            "--subject", "billing-currency-note",
-            "--expectation", "Keep billing currency conventions consistent.",
-            "--strict-scope",
-            "--allow-root",
-            "--global-file", str(global_file),
-        )
-        self.assertEqual(allowed_root.returncode, 0, allowed_root.stderr)
-
-        confirmed_root = self.run_cli(
-            str(repo),
-            "--category", "Sync",
-            "--subject", "cross-sync",
-            "--expectation", "Keep billing and inventory totals synchronized.",
-            "--strict-scope",
-            "--scope-confirmed",
-            "--global-file", str(global_file),
-        )
-        self.assertEqual(confirmed_root.returncode, 0, confirmed_root.stderr)
-
     def test_h2_utf8_bom_accepted_and_malformed_file_isolated_in_index_list_audit(self):
+        module = load_script()
         repo = self.make_repository()
         billing = repo / "apps" / "billing"
         users = repo / "apps" / "users"
@@ -1102,20 +772,9 @@ class InitializeExpectationsTests(unittest.TestCase):
             "- `test-runner`: Run pytest with --reuse-db.\n"
         )
         (repo / "EXPECTATIONS.md").write_text(bom_content, encoding="utf-8")
-        self.assertEqual(
-            self.run_cli(
-                str(billing),
-                "--global-file", str(global_file),
-                "--category", "Money",
-                "--subject", "decimal-currency",
-                "--expectation", "Use Decimal for money.",
-            ).returncode,
-            0,
-        )
+        module.initialize(billing, "decimal-currency", "Use Decimal for money.", "Money", global_file=global_file)
 
-        # Validate succeeds on BOM file + valid billing file
-        val_ok = self.run_cli("validate", str(repo), "--global-file", str(global_file))
-        self.assertEqual(val_ok.returncode, 0, val_ok.stderr)
+        self.assertEqual(len(module.validate_tree(repo, global_file=global_file)), 2)
 
         # 2. Introduce one malformed file in apps/users/EXPECTATIONS.md (extra prose sentence)
         (users / "EXPECTATIONS.md").write_text(
@@ -1127,45 +786,37 @@ class InitializeExpectationsTests(unittest.TestCase):
         )
 
         # index, list, and audit MUST NOT crash; they report per-file errors and keep valid files
-        idx_res = self.run_cli("index", str(repo), "--global-file", str(global_file), "--format", "json")
-        self.assertEqual(idx_res.returncode, 0, idx_res.stderr)
-        idx_data = json.loads(idx_res.stdout)
+        idx_data = module.build_startup_index(repo, global_file=global_file)
         self.assertEqual(idx_data["file_count"], 2)
         self.assertEqual(len(idx_data["errors"]), 1)
         self.assertEqual(idx_data["errors"][0]["file"], "apps/users/EXPECTATIONS.md")
         self.assertIn("line", idx_data["errors"][0]["error"].lower())
         self.assertEqual(idx_data["health"]["parse_error_count"], 1)
 
-        list_res = self.run_cli("list", str(repo), "--global-file", str(global_file), "--json")
-        self.assertEqual(list_res.returncode, 0, list_res.stderr)
-        list_data = json.loads(list_res.stdout)
+        list_data = module.list_expectations(repo, global_file=global_file)
         self.assertEqual(list_data["file_count"], 2)
         self.assertEqual(len(list_data["errors"]), 1)
         self.assertEqual(list_data["errors"][0]["file"], "apps/users/EXPECTATIONS.md")
 
-        audit_res = self.run_cli("audit", str(repo), "--global-file", str(global_file), "--format", "json")
-        self.assertEqual(audit_res.returncode, 0, audit_res.stderr)
-        audit_data = json.loads(audit_res.stdout)
+        audit_data = module.audit_expectations(repo, global_file=global_file)
         self.assertFalse(audit_data["clean"])
         self.assertEqual(len(audit_data["errors"]), 1)
         self.assertEqual(audit_data["errors"][0]["file"], "apps/users/EXPECTATIONS.md")
 
         # 3. resolve fails closed for malformed file in target's chain, but succeeds for unaffected sibling
-        res_users = self.run_cli("resolve", str(users), "--global-file", str(global_file))
-        self.assertEqual(res_users.returncode, 2)
-        self.assertIn("apps/users/EXPECTATIONS.md", res_users.stderr)
+        with self.assertRaisesRegex(ValueError, "apps/users/EXPECTATIONS.md"):
+            module.resolve_expectations(users, global_file=global_file)
 
-        res_billing = self.run_cli("resolve", str(billing), "--global-file", str(global_file), "--format", "json")
-        self.assertEqual(res_billing.returncode, 0, res_billing.stderr)
-        billing_subjects = {e["subject"] for e in json.loads(res_billing.stdout)["expectations"]}
+        res_billing = module.resolve_expectations(billing, global_file=global_file)
+        billing_subjects = {e["subject"] for e in res_billing["expectations"]}
         self.assertEqual(billing_subjects, {"test-runner", "decimal-currency"})
 
         # validate still fails closed on the repo containing the malformed file
-        val_bad = self.run_cli("validate", str(repo), "--global-file", str(global_file))
-        self.assertEqual(val_bad.returncode, 2)
-        self.assertIn("apps/users/EXPECTATIONS.md", val_bad.stderr)
+        with self.assertRaisesRegex(ValueError, "apps/users/EXPECTATIONS.md"):
+            module.validate_tree(repo, global_file=global_file)
 
     def test_h5_relocate_refuses_silent_overwrite_and_reports_collision_and_inheritance_impact(self):
+        module = load_script()
         repo = self.make_repository()
         billing = repo / "apps" / "billing"
         inventory = repo / "apps" / "inventory"
@@ -1175,56 +826,34 @@ class InitializeExpectationsTests(unittest.TestCase):
         (inventory / "apps.py").write_text("# inventory\n", encoding="utf-8")
         global_file = self.make_non_git_workspace() / "global_expectations.md"
 
-        # Root has orm-queries; apps/billing overrides orm-queries with a different value
-        self.assertEqual(
-            self.run_cli(
-                str(repo),
-                "--global-file", str(global_file),
-                "--category", "Django",
-                "--subject", "orm-queries",
-                "--expectation", "Use select_related.",
-            ).returncode,
-            0,
-        )
-        self.assertEqual(
-            self.run_cli(
-                str(billing),
-                "--global-file", str(global_file),
-                "--category", "Django",
-                "--subject", "orm-queries",
-                "--expectation", "Wrap all billing writes in transaction.atomic().",
-            ).returncode,
-            0,
+        module.initialize(repo, "orm-queries", "Use select_related.", "Django", global_file=global_file)
+        module.initialize(
+            billing,
+            "orm-queries",
+            "Wrap all billing writes in transaction.atomic().",
+            "Django",
+            global_file=global_file,
         )
         original_root = (repo / "EXPECTATIONS.md").read_text(encoding="utf-8")
         original_billing = (billing / "EXPECTATIONS.md").read_text(encoding="utf-8")
 
-        # Without --overwrite, relocate refuses and preserves destination override
-        refused = self.run_cli(
-            "relocate",
-            "--from", str(repo),
-            "--to", str(billing),
-            "--subject", "orm-queries",
-            "--global-file", str(global_file),
-        )
-        self.assertEqual(refused.returncode, 2)
-        self.assertIn("--overwrite", refused.stderr)
-        self.assertIn("orm-queries", refused.stderr)
+        # Without overwrite=True, relocate refuses and preserves destination override
+        with self.assertRaisesRegex(ValueError, "orm-queries"):
+            module.relocate_expectations(
+                source=repo,
+                moves={"orm-queries": billing},
+                global_file=global_file,
+            )
         self.assertEqual((repo / "EXPECTATIONS.md").read_text(encoding="utf-8"), original_root)
         self.assertEqual((billing / "EXPECTATIONS.md").read_text(encoding="utf-8"), original_billing)
 
-        # With --overwrite, relocate replaces destination and reports collision + inheritance impact
-        forced = self.run_cli(
-            "relocate",
-            "--from", str(repo),
-            "--to", str(billing),
-            "--subject", "orm-queries",
-            "--overwrite",
-            "--global-file", str(global_file),
-            "--format", "json",
+        # With overwrite=True, relocate replaces destination and reports collision + inheritance impact
+        data = module.relocate_expectations(
+            source=repo,
+            moves={"orm-queries": billing},
+            global_file=global_file,
+            overwrite=True,
         )
-        self.assertEqual(forced.returncode, 0, forced.stderr)
-        data = json.loads(forced.stdout)
         self.assertEqual(len(data["collisions"]), 1)
         self.assertEqual(data["collisions"][0]["subject"], "orm-queries")
         self.assertTrue(data["collisions"][0]["overwritten"])
@@ -1234,50 +863,31 @@ class InitializeExpectationsTests(unittest.TestCase):
         )
         self.assertEqual(data["collisions"][0]["incoming_expectation"], "Use select_related.")
         self.assertIn("Use select_related.", (billing / "EXPECTATIONS.md").read_text(encoding="utf-8"))
-        # Inheritance impact reports that apps/inventory no longer inherits orm-queries
         self.assertEqual(len(data["inheritance_impact"]), 1)
         self.assertIn("apps/inventory", data["inheritance_impact"][0]["scopes_losing_inheritance"])
 
-    # --- Short-lived / expiring expectations ---
+    # --- Short-lived / expiring expectations (internal evaluation only, zero CLI surface) ---
 
-    def test_expiry_tag_preserved_and_cli_creation_flags_removed(self):
+    def test_expiry_tag_preserved_in_internal_write(self):
+        module = load_script()
         repo = self.make_repository()
         global_file = self.make_non_git_workspace() / "global_expectations.md"
 
-        # Writing an entry with a concrete [expires: YYYY-MM-DD] tag in the text works cleanly
-        res = self.run_cli(
-            str(repo),
-            "--global-file", str(global_file),
-            "--category", "Migrations",
-            "--subject", "v1-fallback",
-            "--expectation", "Keep v1 fallback enabled for BILL-42. [expires: 2026-06-15]",
+        module.initialize(
+            repo,
+            subject="v1-fallback",
+            expectation="Keep v1 fallback enabled for BILL-42. [expires: 2026-06-15]",
+            category="Migrations",
+            global_file=global_file,
         )
-        self.assertEqual(res.returncode, 0, res.stderr)
         content = (repo / "EXPECTATIONS.md").read_text(encoding="utf-8")
         self.assertIn(
             "- `v1-fallback`: Keep v1 fallback enabled for BILL-42. [expires: 2026-06-15]",
             content,
         )
 
-        # CLI creation flags for expiry are not exposed on initialize
-        removed_flag_cases = [
-            ("--expires", ["--expires", "2026-06-15"]),
-            ("--expires-in", ["--expires-in", "1w"]),
-            ("initialize --today", ["--today", "2026-06-01"]),
-        ]
-        for label, extra_args in removed_flag_cases:
-            with self.subTest(flag=label):
-                proc = self.run_cli(
-                    str(repo),
-                    "--global-file", str(global_file),
-                    "--subject", "temp-rule",
-                    "--expectation", "Keep temporary guardrail.",
-                    *extra_args,
-                )
-                self.assertNotEqual(proc.returncode, 0, f"Expected {label} to be rejected")
-                self.assertIn("unrecognized arguments", proc.stderr)
-
     def test_expiry_backwards_compatibility_and_malformed_tag_graceful_handling(self):
+        module = load_script()
         repo = self.make_repository()
         global_file = self.make_non_git_workspace() / "global_expectations.md"
         exp_file = repo / "EXPECTATIONS.md"
@@ -1289,18 +899,13 @@ class InitializeExpectationsTests(unittest.TestCase):
             + "- `bad-format`: Keep shadow writes. [expires: next-week]\n",
             encoding="utf-8",
         )
+        today = date(2026, 6, 10)
 
         # validate must NOT crash on malformed expiry tags
-        val = self.run_cli("validate", str(repo), "--global-file", str(global_file))
-        self.assertEqual(val.returncode, 0, val.stderr)
+        self.assertEqual(len(module.validate_tree(repo, global_file=global_file)), 1)
 
         # resolve returns plain rule with status 'none' and surfaces warnings without crashing
-        res = self.run_cli(
-            "resolve", str(repo), "--global-file", str(global_file),
-            "--today", "2026-06-10", "--format", "json",
-        )
-        self.assertEqual(res.returncode, 0, res.stderr)
-        res_data = json.loads(res.stdout)
+        res_data = module.resolve_expectations(repo, global_file=global_file, today=today)
         by_subj = {item["subject"]: item for item in res_data["expectations"]}
         self.assertEqual(by_subj["plain-rule"]["expires"], None)
         self.assertEqual(by_subj["plain-rule"]["expiry_status"], "none")
@@ -1310,25 +915,16 @@ class InitializeExpectationsTests(unittest.TestCase):
         self.assertIn("expiry_warning", by_subj["bad-format"])
 
         # audit and index report malformed expiry tags as findings without crashing
-        aud = self.run_cli(
-            "audit", str(repo), "--global-file", str(global_file),
-            "--today", "2026-06-10", "--format", "json",
-        )
-        self.assertEqual(aud.returncode, 0, aud.stderr)
-        aud_data = json.loads(aud.stdout)
+        aud_data = module.audit_expectations(repo, global_file=global_file, today=today)
         self.assertFalse(aud_data["clean"])
         malformed_subjs = {item["subject"] for item in aud_data["malformed_expiry_tags"]}
         self.assertEqual(malformed_subjs, {"bad-tag", "bad-format"})
 
-        idx = self.run_cli(
-            "index", str(repo), "--global-file", str(global_file),
-            "--today", "2026-06-10", "--format", "json",
-        )
-        self.assertEqual(idx.returncode, 0, idx.stderr)
-        idx_data = json.loads(idx.stdout)
+        idx_data = module.build_startup_index(repo, global_file=global_file, today=today)
         self.assertEqual(idx_data["health"]["malformed_expiry_count"], 2)
 
-    def test_expiry_correlation_in_index_audit_list_and_resolve(self):
+    def test_expiry_evaluation_in_index_audit_list_and_resolve_using_today_default_and_injectable_date(self):
+        module = load_script()
         repo = self.make_repository()
         global_file = self.make_non_git_workspace() / "global_expectations.md"
         exp_file = repo / "EXPECTATIONS.md"
@@ -1342,18 +938,23 @@ class InitializeExpectationsTests(unittest.TestCase):
             + "- `expired-rule`: Expired 3 days ago. [expires: 2026-06-07]\n",
             encoding="utf-8",
         )
-        today = "2026-06-10"
+        fixed_today = date(2026, 6, 10)
 
-        # 1. resolve (JSON + Markdown)
-        res_json = self.run_cli(
-            "resolve", str(repo), "--global-file", str(global_file),
-            "--today", today, "--format", "json",
-        )
-        self.assertEqual(res_json.returncode, 0, res_json.stderr)
-        rdata = json.loads(res_json.stdout)
-        self.assertEqual(rdata["as_of"], today)
-        self.assertEqual(rdata["expired_count"], 1)
-        self.assertEqual(rdata["expiring_soon_count"], 2)
+        class _FixedDate(date):
+            @classmethod
+            def today(cls) -> date:
+                return fixed_today
+
+        # Verify default date.today() + default 3-day threshold works automatically with no args
+        with mock.patch.object(module, "date", _FixedDate):
+            rdata = module.resolve_expectations(repo, global_file=global_file)
+            self.assertEqual(rdata["as_of"], "2026-06-10")
+            self.assertEqual(rdata["expiring_within_days"], 3)
+            self.assertEqual(rdata["expired_count"], 1)
+            self.assertEqual(rdata["expiring_soon_count"], 2)
+
+        # 1. resolve (dict + Markdown)
+        rdata = module.resolve_expectations(repo, global_file=global_file, today=fixed_today)
         rmap = {item["subject"]: item for item in rdata["expectations"]}
         self.assertEqual(rmap["plain-rule"]["expiry_status"], "none")
         self.assertIsNone(rmap["plain-rule"]["expires"])
@@ -1369,21 +970,13 @@ class InitializeExpectationsTests(unittest.TestCase):
         self.assertEqual(rmap["expired-rule"]["days_overdue"], 3)
         self.assertIsNone(rmap["expired-rule"]["days_remaining"])
 
-        res_md = self.run_cli(
-            "resolve", str(repo), "--global-file", str(global_file), "--today", today,
-        )
-        self.assertEqual(res_md.returncode, 0, res_md.stderr)
-        self.assertIn("EXPIRED: 3 days overdue", res_md.stdout)
-        self.assertIn("expires today (2026-06-10), 0 days remaining", res_md.stdout)
-        self.assertIn("2 days remaining", res_md.stdout)
+        res_md = module.format_resolved_markdown(rdata)
+        self.assertIn("EXPIRED: 3 days overdue", res_md)
+        self.assertIn("expires today (2026-06-10), 0 days remaining", res_md)
+        self.assertIn("2 days remaining", res_md)
 
-        # 2. list (JSON + text)
-        lst_json = self.run_cli(
-            "list", str(repo), "--global-file", str(global_file),
-            "--today", today, "--json",
-        )
-        self.assertEqual(lst_json.returncode, 0, lst_json.stderr)
-        ldata = json.loads(lst_json.stdout)
+        # 2. list
+        ldata = module.list_expectations(repo, global_file=global_file, today=fixed_today)
         self.assertEqual(ldata["expired_count"], 1)
         self.assertEqual(ldata["expiring_soon_count"], 2)
         lmap = {r["subject"]: r for r in ldata["files"][0]["rules"]}
@@ -1394,21 +987,8 @@ class InitializeExpectationsTests(unittest.TestCase):
         self.assertEqual(lmap["valid-rule"]["expiry_status"], "valid")
         self.assertEqual(lmap["plain-rule"]["expiry_status"], "none")
 
-        lst_txt = self.run_cli(
-            "list", str(repo), "--global-file", str(global_file), "--today", today,
-        )
-        self.assertEqual(lst_txt.returncode, 0, lst_txt.stderr)
-        self.assertIn("[1 expired, 2 expiring soon]", lst_txt.stdout)
-        self.assertIn("[EXPIRED] `expired-rule`", lst_txt.stdout)
-        self.assertIn("[EXPIRING SOON] `today-rule`", lst_txt.stdout)
-
-        # 3. audit (JSON + Markdown) + configurable --expiring-within-days
-        aud_json = self.run_cli(
-            "audit", str(repo), "--global-file", str(global_file),
-            "--today", today, "--format", "json",
-        )
-        self.assertEqual(aud_json.returncode, 0, aud_json.stderr)
-        adata = json.loads(aud_json.stdout)
+        # 3. audit (default 3-day horizon + injectable internal threshold)
+        adata = module.audit_expectations(repo, global_file=global_file, today=fixed_today)
         self.assertFalse(adata["clean"])
         self.assertEqual(len(adata["expired_rules"]), 1)
         self.assertEqual(adata["expired_rules"][0]["subject"], "expired-rule")
@@ -1417,48 +997,30 @@ class InitializeExpectationsTests(unittest.TestCase):
             {r["subject"]: r["days_remaining"] for r in adata["expiring_soon_rules"]},
             {"soon-rule": 2, "today-rule": 0},
         )
+        adata_tight = module.audit_expectations(
+            repo, global_file=global_file, today=fixed_today, expiring_within_days=1
+        )
+        self.assertEqual([r["subject"] for r in adata_tight["expiring_soon_rules"]], ["today-rule"])
 
-        # With --expiring-within-days 1, soon-rule (2 days away) becomes valid
-        aud_tight = self.run_cli(
-            "audit", str(repo), "--global-file", str(global_file),
-            "--today", today, "--expiring-within-days", "1", "--format", "json",
-        )
-        self.assertEqual(aud_tight.returncode, 0, aud_tight.stderr)
-        adata_tight = json.loads(aud_tight.stdout)
-        self.assertEqual(
-            [r["subject"] for r in adata_tight["expiring_soon_rules"]],
-            ["today-rule"],
-        )
+        aud_md = module.format_audit_markdown(adata)
+        self.assertIn("## Expired Expectations", aud_md)
+        self.assertIn("3 days overdue", aud_md)
+        self.assertIn("## Expiring Soon Expectations", aud_md)
 
-        aud_md = self.run_cli(
-            "audit", str(repo), "--global-file", str(global_file), "--today", today,
-        )
-        self.assertEqual(aud_md.returncode, 0, aud_md.stderr)
-        self.assertIn("## Expired Expectations", aud_md.stdout)
-        self.assertIn("3 days overdue", aud_md.stdout)
-        self.assertIn("## Expiring Soon Expectations", aud_md.stdout)
-
-        # 4. index (JSON + Markdown)
-        idx_json = self.run_cli(
-            "index", str(repo), "--global-file", str(global_file),
-            "--today", today, "--format", "json",
-        )
-        self.assertEqual(idx_json.returncode, 0, idx_json.stderr)
-        idata = json.loads(idx_json.stdout)
+        # 4. index (dict + Markdown)
+        idata = module.build_startup_index(repo, global_file=global_file, today=fixed_today)
         self.assertEqual(idata["health"]["expired_rule_count"], 1)
         self.assertEqual(idata["health"]["expiring_soon_rule_count"], 2)
         self.assertEqual(idata["expired_rules"][0]["days_overdue"], 3)
 
-        idx_md = self.run_cli(
-            "index", str(repo), "--global-file", str(global_file), "--today", today,
-        )
-        self.assertEqual(idx_md.returncode, 0, idx_md.stderr)
-        self.assertIn("## Expiring & Expired Expectations", idx_md.stdout)
-        self.assertIn("EXPIRED: `expired-rule`", idx_md.stdout)
-        self.assertIn("3 days overdue", idx_md.stdout)
-        self.assertIn("EXPIRING SOON: `today-rule`", idx_md.stdout)
+        idx_md = module.format_startup_index_markdown(idata)
+        self.assertIn("## Expiring & Expired Expectations", idx_md)
+        self.assertIn("EXPIRED: `expired-rule`", idx_md)
+        self.assertIn("3 days overdue", idx_md)
+        self.assertIn("EXPIRING SOON: `today-rule`", idx_md)
 
     def test_expired_entries_never_auto_pruned_or_silently_dropped(self):
+        module = load_script()
         repo = self.make_repository()
         global_file = self.make_non_git_workspace() / "global_expectations.md"
         exp_file = repo / "EXPECTATIONS.md"
@@ -1469,79 +1031,118 @@ class InitializeExpectationsTests(unittest.TestCase):
         )
         exp_file.write_text(original_text, encoding="utf-8")
         original_bytes = exp_file.read_bytes()
+        fixed_today = date(2026, 6, 10)
 
-        commands = [
-            ("index", str(repo), "--global-file", str(global_file), "--today", "2026-06-10"),
-            ("index", str(repo), "--global-file", str(global_file), "--today", "2026-06-10", "--format", "json"),
-            ("audit", str(repo), "--global-file", str(global_file), "--today", "2026-06-10"),
-            ("audit", str(repo), "--global-file", str(global_file), "--today", "2026-06-10", "--format", "json"),
-            ("list", str(repo), "--global-file", str(global_file), "--today", "2026-06-10"),
-            ("list", str(repo), "--global-file", str(global_file), "--today", "2026-06-10", "--json"),
-            ("resolve", str(repo), "--global-file", str(global_file), "--today", "2026-06-10"),
-            ("resolve", str(repo), "--global-file", str(global_file), "--today", "2026-06-10", "--format", "json"),
-            ("validate", str(repo), "--global-file", str(global_file)),
-        ]
-        for cmd in commands:
-            with self.subTest(cmd=cmd):
-                proc = self.run_cli(*cmd)
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-                # File bytes must be completely unchanged — never auto-pruned
-                self.assertEqual(exp_file.read_bytes(), original_bytes)
-                if cmd[0] in ("index", "audit", "list", "resolve"):
-                    self.assertIn("old-ticket-guard", proc.stdout)
+        idx = module.build_startup_index(repo, global_file=global_file, today=fixed_today)
+        self.assertEqual(exp_file.read_bytes(), original_bytes)
+        self.assertEqual(idx["expired_rules"][0]["subject"], "old-ticket-guard")
 
-    def test_expiry_inspection_invalid_inputs_rejected(self):
+        aud = module.audit_expectations(repo, global_file=global_file, today=fixed_today)
+        self.assertEqual(exp_file.read_bytes(), original_bytes)
+        self.assertEqual(aud["expired_rules"][0]["subject"], "old-ticket-guard")
+
+        lst = module.list_expectations(repo, global_file=global_file, today=fixed_today)
+        self.assertEqual(exp_file.read_bytes(), original_bytes)
+        self.assertEqual(lst["files"][0]["rules"][0]["subject"], "old-ticket-guard")
+
+        res = module.resolve_expectations(repo, global_file=global_file, today=fixed_today)
+        self.assertEqual(exp_file.read_bytes(), original_bytes)
+        self.assertEqual(res["expectations"][0]["subject"], "old-ticket-guard")
+
+        module.validate_tree(repo, global_file=global_file)
+        self.assertEqual(exp_file.read_bytes(), original_bytes)
+
+    # --- Negative CLI & documentation assertions ---
+
+    def test_removed_cli_commands_and_flags_are_rejected(self):
         repo = self.make_repository()
         global_file = self.make_non_git_workspace() / "global_expectations.md"
 
-        invalid_cases = [
-            (
-                "invalid --today calendar date on audit",
-                [
-                    "audit", str(repo), "--global-file", str(global_file),
-                    "--today", "2026-02-30",
-                ],
-            ),
-            (
-                "non-iso --today on resolve",
-                [
-                    "resolve", str(repo), "--global-file", str(global_file),
-                    "--today", "next-week",
-                ],
-            ),
-            (
-                "invalid --today on index",
-                [
-                    "index", str(repo), "--global-file", str(global_file),
-                    "--today", "2026-99-99",
-                ],
-            ),
-            (
-                "negative --expiring-within-days",
-                [
-                    "audit", str(repo), "--global-file", str(global_file),
-                    "--expiring-within-days", "-1",
-                ],
-            ),
+        rejected_invocations = [
+            ("index", ["index", str(repo)]),
+            ("index --today", ["index", str(repo), "--today", "2026-06-10"]),
+            ("index --expiring-within-days", ["index", str(repo), "--expiring-within-days", "3"]),
+            ("audit", ["audit", str(repo)]),
+            ("audit --today", ["audit", str(repo), "--today", "2026-06-10"]),
+            ("audit --expiring-within-days", ["audit", str(repo), "--expiring-within-days", "5"]),
+            ("list", ["list", str(repo)]),
+            ("list --today", ["list", str(repo), "--today", "2026-06-10"]),
+            ("list --expiring-within-days", ["list", str(repo), "--expiring-within-days", "2"]),
+            ("resolve", ["resolve", str(repo)]),
+            ("resolve --today", ["resolve", str(repo), "--today", "2026-06-10"]),
+            ("resolve --expiring-within-days", ["resolve", str(repo), "--expiring-within-days", "1"]),
+            ("locate", ["locate", str(repo)]),
+            ("relocate", ["relocate", "--from", str(repo), "--to", "global", "--subject", "a"]),
+            ("relocate --overwrite", ["relocate", "--from", str(repo), "--to", "global", "--subject", "a", "--overwrite"]),
+            ("validate", ["validate", str(repo)]),
+            ("remove", ["remove", str(repo), "--subject", "a"]),
+            ("--expires", [str(repo), "--subject", "a", "--expectation", "b", "--expires", "2026-06-15"]),
+            ("--expires-in", [str(repo), "--subject", "a", "--expectation", "b", "--expires-in", "1w"]),
+            ("--today", [str(repo), "--subject", "a", "--expectation", "b", "--today", "2026-06-01"]),
+            ("--strict-scope", [str(repo), "--subject", "a", "--expectation", "b", "--strict-scope"]),
+            ("--scope-confirmed", [str(repo), "--subject", "a", "--expectation", "b", "--scope-confirmed"]),
+            ("--allow-root", [str(repo), "--subject", "a", "--expectation", "b", "--allow-root"]),
+            ("--print-global-instruction", ["--print-global-instruction"]),
+            ("--global-file", [str(repo), "--global-file", str(global_file)]),
+            ("--help", ["--help"]),
         ]
-        for label, args in invalid_cases:
-            with self.subTest(case=label):
+        for label, args in rejected_invocations:
+            with self.subTest(invocation=label):
                 proc = self.run_cli(*args)
-                self.assertNotEqual(proc.returncode, 0, f"Expected failure for {label}")
-                self.assertTrue(proc.stderr.strip(), f"Expected clear error message for {label}")
+                self.assertNotEqual(proc.returncode, 0, f"Expected {label} to be rejected")
+                self.assertIn("no CLI interface", proc.stderr)
+
+    def test_docs_have_zero_non_setup_cli_commands_flags_or_privileged_instructions(self):
+        readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        skill_text = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+
+        forbidden_tokens = [
+            "--today",
+            "--expiring-within-days",
+            "--expires-in",
+            "--expires",
+            "--strict-scope",
+            "--scope-confirmed",
+            "--allow-root",
+            "--overwrite",
+            "--print-global-instruction",
+            "--harness",
+            "--auto-scope",
+            "--keep-empty-source",
+            "--prune-empty",
+            "--no-global",
+            "--all-projects",
+            "--no-discover",
+            "expectations-ctl status",
+            "initialize_expectations.py index",
+            "initialize_expectations.py audit",
+            "initialize_expectations.py list",
+            "initialize_expectations.py resolve",
+            "initialize_expectations.py locate",
+            "initialize_expectations.py relocate",
+            "initialize_expectations.py validate",
+            "initialize_expectations.py remove",
+            "session_expectations.py discover",
+            "session_expectations.py read",
+            "session_expectations.py suggest",
+            "sudo ",
+        ]
+        for doc_name, doc_text in (("README.md", readme_text), ("SKILL.md", skill_text)):
+            for token in forbidden_tokens:
+                with self.subTest(doc=doc_name, token=token):
+                    self.assertNotIn(token, doc_text)
+
+        # README.md must not ask the user to manually create .expectations.toml
+        self.assertNotIn(".expectations.toml", readme_text)
 
     def test_skill_markdown_documents_short_lived_expectations_and_no_auto_prune(self):
         skill_text = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
         lowered = skill_text.lower()
 
         self.assertIn("[expires: YYYY-MM-DD]", skill_text)
-        self.assertNotIn("--expires-in", skill_text)
-        self.assertNotIn("--expires", skill_text)
         self.assertIn("short-lived", lowered)
         self.assertIn("natural-language creation", lowered)
-        # Conversational review guidance
         self.assertIn("want to remove it", lowered)
-        # Explicit no-auto-prune rule and sibling-ticket rationale
         self.assertIn("never auto-prune", lowered)
         self.assertIn("sibling ticket", lowered)
         self.assertIn("human decides", lowered)

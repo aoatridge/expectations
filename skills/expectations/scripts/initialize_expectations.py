@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Create, surgically update, index, locate, audit, relocate, resolve, validate, remove, and list scoped expectations."""
+"""Internal library for scoped EXPECTATIONS.md parsing, hierarchy, expiry, and maintenance."""
 
 from __future__ import annotations
 
-import argparse
-import json
 import os
 import re
 import sys
@@ -24,9 +22,6 @@ SUBJECT_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 ISO_DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 EXPIRY_TAG_RE = re.compile(r"\s*\[expires\s*:\s*([^\]]*)\]\s*$", re.IGNORECASE)
 DEFAULT_EXPIRING_WITHIN_DAYS = 3
-SUBCOMMANDS = frozenset(
-    {"index", "locate", "audit", "relocate", "resolve", "validate", "remove", "list"}
-)
 APP_CONTAINER_DIRS = frozenset(
     {
         "apps",
@@ -227,7 +222,7 @@ def get_global_expectations_path(global_file: Path | None = None) -> Path:
     """Return the path to the user's single harness-agnostic global EXPECTATIONS.md.
 
     Precedence:
-    1. Explicit global_file argument (--global-file)
+    1. Explicit global_file argument
     2. EXPECTATIONS_GLOBAL_FILE environment variable
     3. $XDG_CONFIG_HOME/expectations/EXPECTATIONS.md (when XDG_CONFIG_HOME is set)
     4. ~/.expectations/EXPECTATIONS.md
@@ -326,30 +321,6 @@ def validate_category(category: str) -> str:
     return category
 
 
-def parse_iso_date(raw: str, flag_name: str = "--today") -> date:
-    """Strictly parse a YYYY-MM-DD calendar date or raise a clear ValueError."""
-    cleaned = raw.strip()
-    if not ISO_DATE_PATTERN.fullmatch(cleaned):
-        raise ValueError(
-            f"Invalid {flag_name} date '{raw}': expected YYYY-MM-DD format."
-        )
-    try:
-        return date.fromisoformat(cleaned)
-    except ValueError as error:
-        raise ValueError(
-            f"Invalid {flag_name} calendar date '{raw}': {error}"
-        ) from error
-
-
-def resolve_today(today: str | date | None = None) -> date:
-    """Return deterministic override date or local today()."""
-    if today is None:
-        return date.today()
-    if isinstance(today, date):
-        return today
-    return parse_iso_date(today, "--today")
-
-
 def extract_expiry(value: str) -> tuple[str, date | None, str | None]:
     """Extract an optional trailing `[expires: YYYY-MM-DD]` tag without ever crashing.
 
@@ -379,12 +350,13 @@ def extract_expiry(value: str) -> tuple[str, date | None, str | None]:
 
 def evaluate_expiry(
     value: str,
-    today: date,
+    today: date | None = None,
     expiring_within_days: int = DEFAULT_EXPIRING_WITHIN_DAYS,
 ) -> dict[str, Any]:
     """Evaluate expiry metadata for a single expectation value against today."""
     if expiring_within_days < 0:
-        raise ValueError("--expiring-within-days must be a non-negative integer")
+        raise ValueError("expiring_within_days must be a non-negative integer")
+    resolved_today = today if today is not None else date.today()
     clean_text, exp_date, warning = extract_expiry(value)
     if warning is not None:
         return {
@@ -404,7 +376,7 @@ def evaluate_expiry(
             "days_overdue": None,
             "expiry_warning": None,
         }
-    delta = (exp_date - today).days
+    delta = (exp_date - resolved_today).days
     if delta < 0:
         return {
             "text": clean_text,
@@ -542,7 +514,7 @@ def find_repository_root(target: Path) -> Path:
 
 
 def resolve_repository_root(target: Path, root: Path | None = None) -> Path:
-    """Return explicit --root (validating containment) or enclosing Git repository root."""
+    """Return explicit root (validating containment) or enclosing Git repository root."""
     if root is not None:
         resolved_root = root.expanduser().resolve()
         if not resolved_root.is_dir():
@@ -551,7 +523,7 @@ def resolve_repository_root(target: Path, root: Path | None = None) -> Path:
         try:
             target_dir.relative_to(resolved_root)
         except ValueError as error:
-            raise ValueError(f"Target {target} is outside --root {resolved_root}") from error
+            raise ValueError(f"Target {target} is outside root {resolved_root}") from error
         return resolved_root
     return find_repository_root(target)
 
@@ -783,8 +755,7 @@ def recommend_placement(
         if confidence == "low":
             warning = (
                 f"Low-confidence name-only match for app '{matched_boundary['name']}' "
-                f"('{recommended_scope}'). If this rule is intentionally repo-wide, pass "
-                "--scope-confirmed or --allow-root."
+                f"('{recommended_scope}'). Confirm with the user if this rule is intentionally repo-wide."
             )
     elif is_target_root_or_container and len(text_matches) > 1:
         ambiguous_apps = [b["scope"] for b in text_matches]
@@ -793,7 +764,7 @@ def recommend_placement(
             "Context references multiple apps ("
             + ", ".join(ambiguous_apps)
             + "). Split into separate app-scoped expectations rather than dumping at root, "
-            "or pass --scope-confirmed / --allow-root if intentionally repo-wide."
+            "or confirm with the user if intentionally repo-wide."
         )
         reason = "Multiple app boundaries matched; requires splitting or explicit scope choice."
     elif is_target_root_or_container and boundaries:
@@ -869,15 +840,12 @@ def initialize(
     is_global: bool = False,
     global_file: Path | None = None,
     auto_scope: bool = False,
-    strict_scope: bool = False,
-    scope_confirmed: bool = False,
-    allow_root: bool = False,
 ) -> Path:
     """Validate first, then atomically create or surgically update EXPECTATIONS.md."""
     if (subject is None) != (expectation is None):
-        raise ValueError("--subject and --expectation must be provided together")
+        raise ValueError("subject and expectation must be provided together")
     if category is not None and subject is None:
-        raise ValueError("--category requires --subject and --expectation")
+        raise ValueError("category requires subject and expectation")
 
     if is_global:
         expectations_file = get_global_expectations_path(global_file)
@@ -894,7 +862,7 @@ def initialize(
         return expectations_file
 
     if target is None:
-        raise ValueError("Target directory is required unless --global is specified")
+        raise ValueError("Target directory is required unless is_global is True")
 
     resolved_target = target.expanduser().resolve()
     if not resolved_target.exists():
@@ -904,8 +872,7 @@ def initialize(
 
     resolve_repository_root(resolved_target, root)
 
-    bypass_strict = scope_confirmed or allow_root
-    if auto_scope or (strict_scope and not bypass_strict):
+    if auto_scope:
         placement = recommend_placement(
             resolved_target,
             text=expectation,
@@ -913,21 +880,7 @@ def initialize(
             root=root,
             global_file=global_file,
         )
-        if strict_scope and not bypass_strict and placement["root_dump_prevented"]:
-            raise ValueError(
-                f"Refusing to dump app-specific expectation at '{placement['target_scope']}'; "
-                f"use owning app directory '{placement['recommended_scope']}' instead "
-                "(or pass --scope-confirmed / --allow-root if intentionally repo-wide)."
-            )
-        if strict_scope and not bypass_strict and placement["ambiguous_apps"]:
-            raise ValueError(
-                "Refusing to write rule referencing multiple apps ("
-                + ", ".join(placement["ambiguous_apps"])
-                + ") into a single scope; split into app-scoped files "
-                "(or pass --scope-confirmed / --allow-root if intentionally repo-wide)."
-            )
-        if auto_scope:
-            resolved_target = Path(placement["recommended_path"])
+        resolved_target = Path(placement["recommended_path"])
 
     expectations_file = resolved_target / EXPECTATIONS_FILENAME
     content = _read_text_utf8(expectations_file) if expectations_file.exists() else FILE_HEADER
@@ -948,13 +901,13 @@ def resolve_expectations(
     root: Path | None = None,
     global_file: Path | None = None,
     include_global: bool = True,
-    today: str | date | None = None,
+    today: date | None = None,
     expiring_within_days: int = DEFAULT_EXPIRING_WITHIN_DAYS,
 ) -> dict[str, Any]:
     """Walk global base -> repo_root -> target and return merged expectations with provenance."""
     if expiring_within_days < 0:
-        raise ValueError("--expiring-within-days must be a non-negative integer")
-    resolved_today = resolve_today(today)
+        raise ValueError("expiring_within_days must be a non-negative integer")
+    resolved_today = today if today is not None else date.today()
     resolved_target = target.expanduser().resolve()
     if not resolved_target.exists():
         raise ValueError(f"Target path does not exist: {resolved_target}")
@@ -1173,7 +1126,7 @@ def remove_subject(
         expectations_file = get_global_expectations_path(global_file)
     else:
         if target is None:
-            raise ValueError("Target directory is required unless --global is specified")
+            raise ValueError("Target directory is required unless is_global is True")
         resolved_target = target.expanduser().resolve()
         if not resolved_target.is_dir():
             raise ValueError(f"Target directory does not exist: {resolved_target}")
@@ -1226,7 +1179,7 @@ def list_expectations(
     target: Path,
     root: Path | None = None,
     global_file: Path | None = None,
-    today: str | date | None = None,
+    today: date | None = None,
     expiring_within_days: int = DEFAULT_EXPIRING_WITHIN_DAYS,
 ) -> dict[str, Any]:
     """List all EXPECTATIONS.md files and rule counts under target (and global status).
@@ -1234,8 +1187,8 @@ def list_expectations(
     Collects per-file parse errors instead of aborting on the first malformed file.
     """
     if expiring_within_days < 0:
-        raise ValueError("--expiring-within-days must be a non-negative integer")
-    resolved_today = resolve_today(today)
+        raise ValueError("expiring_within_days must be a non-negative integer")
+    resolved_today = today if today is not None else date.today()
     resolved_target = target.expanduser().resolve()
     if not resolved_target.is_dir():
         raise ValueError(f"Target directory does not exist: {resolved_target}")
@@ -1349,13 +1302,13 @@ def build_startup_index(
     target: Path,
     root: Path | None = None,
     global_file: Path | None = None,
-    today: str | date | None = None,
+    today: date | None = None,
     expiring_within_days: int = DEFAULT_EXPIRING_WITHIN_DAYS,
 ) -> dict[str, Any]:
     """One-shot startup index mapping global + all project EXPECTATIONS.md files and app boundaries."""
     if expiring_within_days < 0:
-        raise ValueError("--expiring-within-days must be a non-negative integer")
-    resolved_today = resolve_today(today)
+        raise ValueError("expiring_within_days must be a non-negative integer")
+    resolved_today = today if today is not None else date.today()
     resolved_target = target.expanduser().resolve()
     if not resolved_target.exists():
         raise ValueError(f"Target path does not exist: {resolved_target}")
@@ -1522,7 +1475,7 @@ def audit_expectations(
     root: Path | None = None,
     global_file: Path | None = None,
     boundaries: list[dict[str, Any]] | None = None,
-    today: str | date | None = None,
+    today: date | None = None,
     expiring_within_days: int = DEFAULT_EXPIRING_WITHIN_DAYS,
 ) -> dict[str, Any]:
     """Audit all EXPECTATIONS.md files for misplaced app rules, mixed-app files, duplicates, empty files, and expiry.
@@ -1530,8 +1483,8 @@ def audit_expectations(
     Collects per-file parse errors instead of aborting on the first malformed file.
     """
     if expiring_within_days < 0:
-        raise ValueError("--expiring-within-days must be a non-negative integer")
-    resolved_today = resolve_today(today)
+        raise ValueError("expiring_within_days must be a non-negative integer")
+    resolved_today = today if today is not None else date.today()
     resolved_target = target.expanduser().resolve()
     if not resolved_target.exists():
         raise ValueError(f"Target path does not exist: {resolved_target}")
@@ -2044,7 +1997,7 @@ def relocate_expectations(
         )
         raise ValueError(
             "Refusing to overwrite existing destination subject(s) with different values: "
-            f"{details}. Pass --overwrite to replace."
+            f"{details}. Set overwrite=True to replace."
         )
 
     # Compute inheritance impact when moving rules down from root or a container directory
@@ -2142,508 +2095,11 @@ def format_relocate_markdown(result: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def build_default_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description=(
-            "Initialize or update a scoped EXPECTATIONS.md file. "
-            "Subcommands: index, locate, audit, relocate, resolve, validate, remove, list."
-        )
-    )
-    parser.add_argument("target", nargs="?", default=".")
-    parser.add_argument("--subject")
-    parser.add_argument("--expectation")
-    parser.add_argument("--category")
-    parser.add_argument(
-        "--global",
-        dest="is_global",
-        action="store_true",
-        help="Target the user's single global EXPECTATIONS.md (~/.expectations/EXPECTATIONS.md).",
-    )
-    parser.add_argument(
-        "--global-file",
-        help="Override the global EXPECTATIONS.md file path.",
-    )
-    parser.add_argument(
-        "--auto-scope",
-        action="store_true",
-        help="Automatically route to the nearest owning app directory instead of dumping at root.",
-    )
-    parser.add_argument(
-        "--strict-scope",
-        action="store_true",
-        help="Fail closed if an app-specific expectation is targeted at the repository root.",
-    )
-    parser.add_argument(
-        "--scope-confirmed",
-        action="store_true",
-        help="Confirm the target scope and bypass --strict-scope refusals for intentionally repo-wide rules.",
-    )
-    parser.add_argument(
-        "--allow-root",
-        action="store_true",
-        help="Allow writing to repository root under --strict-scope (alias for --scope-confirmed).",
-    )
-    parser.add_argument(
-        "--root",
-        help="Explicit workspace root boundary (optional; defaults to enclosing .git root).",
-    )
-    parser.add_argument("--print-global-instruction", action="store_true")
-    parser.add_argument(
-        "--harness",
-        choices=("claude", "codex", "cursor", "generic"),
-        default=None,
-        help="Target harness placement hint for --print-global-instruction.",
-    )
-    return parser
-
-
-def build_subcommand_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Manage and inspect scoped EXPECTATIONS.md files."
-    )
-    subparsers = parser.add_subparsers(dest="subcommand", required=True)
-
-    index_parser = subparsers.add_parser(
-        "index",
-        help="Build a one-time startup index of global + all project EXPECTATIONS.md files and app boundaries.",
-    )
-    index_parser.add_argument("repo_root", nargs="?", default=".")
-    index_parser.add_argument(
-        "--format",
-        choices=("markdown", "json"),
-        default="markdown",
-        help="Output format (default: markdown).",
-    )
-    index_parser.add_argument("--root", help="Explicit workspace root boundary.")
-    index_parser.add_argument("--global-file", help="Override the global EXPECTATIONS.md path.")
-    index_parser.add_argument(
-        "--today",
-        help="Optional deterministic reference date (YYYY-MM-DD) for expiry evaluation.",
-    )
-    index_parser.add_argument(
-        "--expiring-within-days",
-        type=int,
-        default=DEFAULT_EXPIRING_WITHIN_DAYS,
-        help=f"Flag expectations expiring within N days as expiring_soon (default: {DEFAULT_EXPIRING_WITHIN_DAYS}).",
-    )
-
-    locate_parser = subparsers.add_parser(
-        "locate",
-        help="Find the tightest owning app/project directory for a target path or rule text.",
-    )
-    locate_parser.add_argument("path", nargs="?", default=".")
-    locate_parser.add_argument("--text", help="Rule text or user request to match against app boundaries.")
-    locate_parser.add_argument("--subject", help="Candidate kebab-case subject to match against app boundaries.")
-    locate_parser.add_argument(
-        "--format",
-        choices=("markdown", "json"),
-        default="markdown",
-        help="Output format (default: markdown).",
-    )
-    locate_parser.add_argument("--root", help="Explicit workspace root boundary.")
-    locate_parser.add_argument("--global-file", help="Override the global EXPECTATIONS.md path.")
-
-    audit_parser = subparsers.add_parser(
-        "audit",
-        help="Audit EXPECTATIONS.md files for misplaced app rules, mixed-app files, duplicates, and empty files.",
-    )
-    audit_parser.add_argument("repo_root", nargs="?", default=".")
-    audit_parser.add_argument(
-        "--format",
-        choices=("markdown", "json"),
-        default="markdown",
-        help="Output format (default: markdown).",
-    )
-    audit_parser.add_argument("--root", help="Explicit workspace root boundary.")
-    audit_parser.add_argument("--global-file", help="Override the global EXPECTATIONS.md path.")
-    audit_parser.add_argument(
-        "--today",
-        help="Optional deterministic reference date (YYYY-MM-DD) for expiry evaluation.",
-    )
-    audit_parser.add_argument(
-        "--expiring-within-days",
-        type=int,
-        default=DEFAULT_EXPIRING_WITHIN_DAYS,
-        help=f"Flag expectations expiring within N days as expiring_soon (default: {DEFAULT_EXPIRING_WITHIN_DAYS}).",
-    )
-
-    relocate_parser = subparsers.add_parser(
-        "relocate",
-        help="Atomically move or split subjects from one EXPECTATIONS.md into target app directory/directories.",
-    )
-    relocate_parser.add_argument(
-        "--from",
-        dest="source",
-        required=True,
-        help="Source directory containing EXPECTATIONS.md (or 'global').",
-    )
-    relocate_parser.add_argument(
-        "--to",
-        dest="destination",
-        help="Target directory (or 'global') when used with --subject.",
-    )
-    relocate_parser.add_argument(
-        "--subject",
-        action="append",
-        default=[],
-        help="Subject to move to --to (repeatable).",
-    )
-    relocate_parser.add_argument(
-        "--map",
-        dest="mappings",
-        action="append",
-        default=[],
-        help="Split mapping of the form <subject>=<target-dir-or-global> (repeatable).",
-    )
-    relocate_parser.add_argument("--category", help="Optional replacement category for moved rules.")
-    relocate_parser.add_argument(
-        "--keep-empty-source",
-        action="store_true",
-        help="Keep the source EXPECTATIONS.md header even if 0 rules remain (default removes empty source).",
-    )
-    relocate_parser.add_argument(
-        "--overwrite",
-        action="store_true",
-        help="Overwrite an existing subject in the destination file even if its value differs.",
-    )
-    relocate_parser.add_argument(
-        "--format",
-        choices=("markdown", "json"),
-        default="markdown",
-        help="Output format (default: markdown).",
-    )
-    relocate_parser.add_argument("--root", help="Explicit workspace root boundary.")
-    relocate_parser.add_argument("--global-file", help="Override the global EXPECTATIONS.md path.")
-
-    resolve_parser = subparsers.add_parser(
-        "resolve",
-        help="Resolve effective merged expectations from global base -> repo root -> target.",
-    )
-    resolve_parser.add_argument("path", nargs="?", default=".")
-    resolve_parser.add_argument(
-        "--format",
-        choices=("markdown", "json"),
-        default="markdown",
-        help="Output format (default: markdown).",
-    )
-    resolve_parser.add_argument("--root", help="Explicit workspace root boundary.")
-    resolve_parser.add_argument("--global-file", help="Override the global EXPECTATIONS.md path.")
-    resolve_parser.add_argument(
-        "--no-global",
-        action="store_true",
-        help="Exclude the global EXPECTATIONS.md base layer.",
-    )
-    resolve_parser.add_argument(
-        "--today",
-        help="Optional deterministic reference date (YYYY-MM-DD) for expiry evaluation.",
-    )
-    resolve_parser.add_argument(
-        "--expiring-within-days",
-        type=int,
-        default=DEFAULT_EXPIRING_WITHIN_DAYS,
-        help=f"Flag expectations expiring within N days as expiring_soon (default: {DEFAULT_EXPIRING_WITHIN_DAYS}).",
-    )
-
-    validate_parser = subparsers.add_parser(
-        "validate",
-        help="Validate all EXPECTATIONS.md files under a repository or subtree.",
-    )
-    validate_parser.add_argument("path", nargs="?", default=".")
-    validate_parser.add_argument("--root", help="Explicit workspace root boundary.")
-    validate_parser.add_argument("--global-file", help="Override the global EXPECTATIONS.md path.")
-    validate_parser.add_argument(
-        "--no-global",
-        action="store_true",
-        help="Exclude the global EXPECTATIONS.md file from validation.",
-    )
-
-    remove_parser = subparsers.add_parser(
-        "remove",
-        help="Surgically remove a subject from a folder's (or global) EXPECTATIONS.md.",
-    )
-    remove_parser.add_argument("target", nargs="?", default=None)
-    remove_parser.add_argument("--subject", required=True)
-    remove_parser.add_argument(
-        "--global",
-        dest="is_global",
-        action="store_true",
-        help="Remove the subject from the global EXPECTATIONS.md.",
-    )
-    remove_parser.add_argument(
-        "--prune-empty",
-        action="store_true",
-        help="Delete the EXPECTATIONS.md file if 0 rules remain after removal.",
-    )
-    remove_parser.add_argument("--root", help="Explicit workspace root boundary.")
-    remove_parser.add_argument("--global-file", help="Override the global EXPECTATIONS.md path.")
-
-    list_parser = subparsers.add_parser(
-        "list",
-        help="List all EXPECTATIONS.md files and rule counts across a repository.",
-    )
-    list_parser.add_argument("repo_root", nargs="?", default=".")
-    list_parser.add_argument("--root", help="Explicit workspace root boundary.")
-    list_parser.add_argument("--global-file", help="Override the global EXPECTATIONS.md path.")
-    list_parser.add_argument("--json", action="store_true", help="Output list as JSON.")
-    list_parser.add_argument(
-        "--today",
-        help="Optional deterministic reference date (YYYY-MM-DD) for expiry evaluation.",
-    )
-    list_parser.add_argument(
-        "--expiring-within-days",
-        type=int,
-        default=DEFAULT_EXPIRING_WITHIN_DAYS,
-        help=f"Flag expectations expiring within N days as expiring_soon (default: {DEFAULT_EXPIRING_WITHIN_DAYS}).",
-    )
-
-    return parser
-
-
-def _format_list_expiry_badge(expired_count: int, expiring_soon_count: int) -> str:
-    parts: list[str] = []
-    if expired_count:
-        parts.append(f"{expired_count} expired")
-    if expiring_soon_count:
-        parts.append(f"{expiring_soon_count} expiring soon")
-    return f" [{', '.join(parts)}]" if parts else ""
-
-
-def _format_list_expiry_details(rules: list[dict[str, Any]]) -> list[str]:
-    lines: list[str] = []
-    for rule in rules:
-        status = rule.get("expiry_status")
-        if status == "expired":
-            overdue = rule.get("days_overdue", 0)
-            day_word = "day" if overdue == 1 else "days"
-            lines.append(
-                f"  - [EXPIRED] `{rule['subject']}` "
-                f"(expired {rule['expires']}, {overdue} {day_word} overdue)"
-            )
-        elif status == "expiring_soon":
-            remaining = rule.get("days_remaining", 0)
-            if remaining == 0:
-                rem_text = "expires today, 0 days remaining"
-            else:
-                day_word = "day" if remaining == 1 else "days"
-                rem_text = f"{remaining} {day_word} remaining"
-            lines.append(
-                f"  - [EXPIRING SOON] `{rule['subject']}` "
-                f"(expires {rule['expires']}, {rem_text})"
-            )
-        if rule.get("expiry_warning"):
-            lines.append(
-                f"  - [WARNING] `{rule['subject']}`: {rule['expiry_warning']}"
-            )
-    return lines
-
-
-def run_subcommand(argv: list[str]) -> int:
-    args = build_subcommand_parser().parse_args(argv)
-    root_path = Path(args.root) if getattr(args, "root", None) else None
-    global_path = Path(args.global_file) if getattr(args, "global_file", None) else None
-
-    try:
-        if args.subcommand == "index":
-            index_data = build_startup_index(
-                Path(args.repo_root),
-                root=root_path,
-                global_file=global_path,
-                today=args.today,
-                expiring_within_days=args.expiring_within_days,
-            )
-            if args.format == "json":
-                print(json.dumps(index_data, indent=2))
-            else:
-                print(format_startup_index_markdown(index_data), end="")
-            return 0
-
-        if args.subcommand == "locate":
-            result = recommend_placement(
-                Path(args.path),
-                text=args.text,
-                subject=args.subject,
-                root=root_path,
-                global_file=global_path,
-            )
-            if args.format == "json":
-                print(json.dumps(result, indent=2))
-            else:
-                print(format_locate_markdown(result), end="")
-            return 0
-
-        if args.subcommand == "audit":
-            report = audit_expectations(
-                Path(args.repo_root),
-                root=root_path,
-                global_file=global_path,
-                today=args.today,
-                expiring_within_days=args.expiring_within_days,
-            )
-            if args.format == "json":
-                print(json.dumps(report, indent=2))
-            else:
-                print(format_audit_markdown(report), end="")
-            return 0
-
-        if args.subcommand == "relocate":
-            moves: dict[str, Path | str] = {}
-            if args.subject:
-                if not args.destination:
-                    raise ValueError("--to is required when using --subject")
-                for subj in args.subject:
-                    moves[subj] = args.destination
-            for mapping in args.mappings:
-                if "=" not in mapping:
-                    raise ValueError(f"Invalid --map value '{mapping}'; expected <subject>=<target-dir>")
-                subj, dest = mapping.split("=", 1)
-                subj = subj.strip()
-                dest = dest.strip()
-                if not subj or not dest:
-                    raise ValueError(f"Invalid --map value '{mapping}'; expected <subject>=<target-dir>")
-                if subj in moves:
-                    raise ValueError(f"Duplicate subject in relocate plan: {subj}")
-                moves[subj] = dest
-            if not moves:
-                raise ValueError("Provide --to with --subject or at least one --map <subject>=<target-dir>")
-            result = relocate_expectations(
-                source=args.source,
-                moves=moves,
-                category=args.category,
-                root=root_path,
-                global_file=global_path,
-                prune_empty_source=not args.keep_empty_source,
-                overwrite=args.overwrite,
-            )
-            if args.format == "json":
-                print(json.dumps(result, indent=2))
-            else:
-                print(format_relocate_markdown(result), end="")
-            return 0
-
-        if args.subcommand == "resolve":
-            result = resolve_expectations(
-                Path(args.path),
-                root=root_path,
-                global_file=global_path,
-                include_global=not args.no_global,
-                today=args.today,
-                expiring_within_days=args.expiring_within_days,
-            )
-            if args.format == "json":
-                print(json.dumps(result, indent=2))
-            else:
-                print(format_resolved_markdown(result), end="")
-            return 0
-
-        if args.subcommand == "validate":
-            files = validate_tree(
-                Path(args.path),
-                root=root_path,
-                global_file=global_path,
-                include_global=not args.no_global,
-            )
-            print(f"Validated {len(files)} EXPECTATIONS.md file(s): OK")
-            return 0
-
-        if args.subcommand == "remove":
-            target_path = Path(args.target) if args.target else None
-            exp_file, remaining = remove_subject(
-                target_path,
-                args.subject,
-                root=root_path,
-                is_global=args.is_global,
-                global_file=global_path,
-                prune_empty=args.prune_empty,
-            )
-            print(f"Expectations file: {exp_file}")
-            print(f"Removed subject: {args.subject}")
-            print(f"Remaining rules: {remaining}")
-            return 0
-
-        if args.subcommand == "list":
-            summary = list_expectations(
-                Path(args.repo_root),
-                root=root_path,
-                global_file=global_path,
-                today=args.today,
-                expiring_within_days=args.expiring_within_days,
-            )
-            if args.json:
-                print(json.dumps(summary, indent=2))
-                return 0
-            if summary["global"]["exists"]:
-                g_count = summary["global"]["rule_count"]
-                g_noun = "rule" if g_count == 1 else "rules"
-                g_badge = _format_list_expiry_badge(
-                    summary["global"].get("expired_count", 0),
-                    summary["global"].get("expiring_soon_count", 0),
-                )
-                print(f"global: {summary['global']['path']} ({g_count} {g_noun}){g_badge}")
-                for detail in _format_list_expiry_details(summary["global"].get("rules", [])):
-                    print(detail)
-            if not summary["files"] and not summary.get("errors"):
-                print(f"No EXPECTATIONS.md files found under {summary['target']}.")
-                return 0
-            for entry in summary["files"]:
-                noun = "rule" if entry["rule_count"] == 1 else "rules"
-                badge = _format_list_expiry_badge(
-                    entry.get("expired_count", 0),
-                    entry.get("expiring_soon_count", 0),
-                )
-                print(f"{entry['file']} ({entry['rule_count']} {noun}){badge}")
-                for detail in _format_list_expiry_details(entry.get("rules", [])):
-                    print(detail)
-            for err in summary.get("errors", []):
-                print(f"ERROR {err['file']}: {err['error']}")
-            print(
-                f"Total: {summary['file_count']} file(s), {summary['total_rules']} rule(s)"
-            )
-            return 0
-    except (OSError, ValueError) as error:
-        print(f"Error: {error}", file=sys.stderr)
-        return 2
-    return 2
-
-
-def run(arguments: list[str] | None = None) -> int:
-    argv = list(sys.argv[1:] if arguments is None else arguments)
-    if argv and argv[0] in SUBCOMMANDS:
-        return run_subcommand(argv)
-
-    args = build_default_parser().parse_args(argv)
-    if args.print_global_instruction:
-        harness = args.harness or "generic"
-        print(format_global_instruction(harness))
-        return 0
-    if args.harness is not None:
-        print("Error: --harness requires --print-global-instruction", file=sys.stderr)
-        return 2
-    try:
-        root_path = Path(args.root) if args.root else None
-        global_path = Path(args.global_file) if args.global_file else None
-        expectations_file = initialize(
-            None if args.is_global else Path(args.target),
-            args.subject,
-            args.expectation,
-            args.category,
-            root=root_path,
-            is_global=args.is_global,
-            global_file=global_path,
-            auto_scope=args.auto_scope,
-            strict_scope=args.strict_scope,
-            scope_confirmed=args.scope_confirmed,
-            allow_root=args.allow_root,
-        )
-    except (OSError, ValueError) as error:
-        print(f"Error: {error}", file=sys.stderr)
-        return 2
-    print(f"Expectations file: {expectations_file}")
-    if args.is_global:
-        print("Scope: global (all projects on this machine)")
-    else:
-        print(f"Scope: {expectations_file.parent} and all descendants")
-    return 0
-
 
 if __name__ == "__main__":
-    raise SystemExit(run())
+    print(
+        "Error: initialize_expectations.py is an internal library module with no CLI interface. "
+        "Use expectations-ctl (install, update, uninstall) for setup.",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)

@@ -83,6 +83,34 @@ class InstallerTests(unittest.TestCase):
             text=True,
         )
 
+    def inspect_install_status(
+        self,
+        env: dict[str, str],
+        ctl_path: Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """Invoke the internal get_install_status() helper (not a CLI subcommand)."""
+        target = ctl_path or CTL_PATH
+        return subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                (
+                    "import importlib.machinery, importlib.util, json, sys; "
+                    "loader = importlib.machinery.SourceFileLoader('ctl_mod', sys.argv[1]); "
+                    "spec = importlib.util.spec_from_loader('ctl_mod', loader); "
+                    "mod = importlib.util.module_from_spec(spec); "
+                    "loader.exec_module(mod); "
+                    "print(json.dumps(mod.get_install_status()))"
+                ),
+                str(target),
+            ],
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+
     def run_in_pty(
         self,
         cmd: list[str],
@@ -155,16 +183,25 @@ class InstallerTests(unittest.TestCase):
         _, _, env = self.make_sandbox()
         help_proc = self.run_ctl(["--help"], env)
         self.assertEqual(help_proc.returncode, 0, help_proc.stderr)
-        self.assertIn("{install,uninstall,status,update}", help_proc.stdout)
+        self.assertIn("{install,uninstall,update}", help_proc.stdout)
+        self.assertNotIn("status", help_proc.stdout)
 
         # Removed subcommands must be rejected
         for removed in (
+            "status",
             "print-global-instruction",
             "initialize",
+            "index",
+            "audit",
+            "locate",
+            "relocate",
             "resolve",
             "validate",
             "remove",
             "list",
+            "discover",
+            "read",
+            "suggest",
         ):
             with self.subTest(subcommand=removed):
                 proc = self.run_ctl([removed], env)
@@ -253,8 +290,8 @@ class InstallerTests(unittest.TestCase):
             self.assertTrue(target.is_symlink(), f"Missing symlink at {target}")
             self.assertTrue((target / "SKILL.md").is_file())
 
-        # Verify manifest & status track all three targets including both Codex locations
-        status = self.run_ctl(["status", "--json"], env)
+        # Verify manifest & internal status track all three targets including both Codex locations
+        status = self.inspect_install_status(env)
         self.assertEqual(status.returncode, 0, status.stderr)
         data = json.loads(status.stdout)
         self.assertTrue(data["installed"])
@@ -374,13 +411,7 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(manifest["editable"])
         self.assertEqual(manifest["source"]["path"], str(REPO_ROOT))
 
-        status = subprocess.run(
-            [str(shim), "status", "--json"],
-            env=env,
-            check=False,
-            capture_output=True,
-            text=True,
-        )
+        status = self.inspect_install_status(env, shim)
         self.assertEqual(status.returncode, 0, status.stderr)
         status_data = json.loads(status.stdout)
         self.assertTrue(status_data["installed"])
@@ -572,7 +603,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.run_ctl(["install"], env, input_text=claude_only).returncode, 0)
         self.assertEqual(self.run_ctl(["install", "--force"], env, input_text=codex_only).returncode, 0)
 
-        status = self.run_ctl(["status", "--json"], env)
+        status = self.inspect_install_status(env)
         self.assertEqual(status.returncode, 0, status.stderr)
         data = json.loads(status.stdout)
         self.assertEqual({t["harness"] for t in data["targets"]}, {"claude", "codex"})
@@ -585,7 +616,7 @@ class InstallerTests(unittest.TestCase):
 
     def test_copy_mode_ignores_pycache_and_status_handles_uninstalled_and_corrupt_manifest(self):
         _, home, env = self.make_sandbox()
-        not_installed = self.run_ctl(["status", "--json"], env)
+        not_installed = self.inspect_install_status(env)
         self.assertEqual(not_installed.returncode, 0)
         self.assertFalse(json.loads(not_installed.stdout)["installed"])
         noop_uninstall = self.run_ctl(["uninstall"], env)
@@ -598,7 +629,7 @@ class InstallerTests(unittest.TestCase):
         pycache.mkdir()
         (pycache / "initialize_expectations.cpython-312.pyc").write_bytes(b"bytecode")
 
-        status = self.run_ctl(["status", "--json"], env)
+        status = self.inspect_install_status(env)
         self.assertEqual(status.returncode, 0)
         self.assertEqual(json.loads(status.stdout)["targets"][0]["status"], "ok")
 
@@ -609,8 +640,8 @@ class InstallerTests(unittest.TestCase):
         manifest_path = home / ".local" / "share" / "expectations" / "manifest.json"
         manifest_path.parent.mkdir(parents=True)
         manifest_path.write_text("{not valid json", encoding="utf-8")
-        corrupt = self.run_ctl(["status"], env)
-        self.assertEqual(corrupt.returncode, 2)
+        corrupt = self.inspect_install_status(env)
+        self.assertNotEqual(corrupt.returncode, 0)
         self.assertIn("Failed to read manifest", corrupt.stderr)
 
     # --- Update mechanism integration tests ---
@@ -704,7 +735,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(upd.returncode, 0, upd.stderr)
         self.assertIn("Updated expectations 0.1.0 -> 0.3.0", upd.stdout)
 
-        status = json.loads(self.run_ctl_at(shim, ["status", "--json"], env).stdout)
+        status = json.loads(self.inspect_install_status(env, shim).stdout)
         self.assertEqual(status["version"], "0.3.0")
         self.assertEqual(status["source"]["git_ref"], "v0.3.0")
 
@@ -762,7 +793,7 @@ class InstallerTests(unittest.TestCase):
         upd = self.run_ctl_at(shim, ["update"], env)
         self.assertEqual(upd.returncode, 0, upd.stderr)
         self.assertIn("Editable symlink install is live", upd.stdout)
-        status = json.loads(self.run_ctl_at(shim, ["status", "--json"], env).stdout)
+        status = json.loads(self.inspect_install_status(env, shim).stdout)
         self.assertEqual(status["version"], "0.4.0")
 
         ref_err = self.run_ctl_at(shim, ["update", "--ref", "main"], env)
@@ -789,7 +820,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(failed.returncode, 2)
         self.assertIn("failed self-validation", failed.stderr)
 
-        status = json.loads(self.run_ctl_at(shim, ["status", "--json"], env).stdout)
+        status = json.loads(self.inspect_install_status(env, shim).stdout)
         self.assertEqual(status["version"], "0.1.0")
         self.assertEqual(status["targets"][0]["status"], "ok")
 
@@ -860,13 +891,7 @@ class InstallerTests(unittest.TestCase):
             self.assertTrue((target / "SKILL.md").is_file())
 
         shim = home / ".local" / "bin" / "expectations-ctl"
-        status = subprocess.run(
-            [str(shim), "status", "--json"],
-            env=env,
-            check=False,
-            capture_output=True,
-            text=True,
-        )
+        status = self.inspect_install_status(env, shim)
         self.assertEqual(status.returncode, 0, status.stderr)
         status_data = json.loads(status.stdout)
         self.assertEqual(status_data["source"]["kind"], "remote")
@@ -923,22 +948,28 @@ class InstallerTests(unittest.TestCase):
         session_script = claude_skill / "scripts" / "session_expectations.py"
         self.assertTrue(session_script.is_file())
         self.assertTrue(os.access(session_script, os.X_OK))
-        session_help = subprocess.run(
-            [sys.executable, str(session_script), "--help"],
+        session_import = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                (
+                    "import importlib.util, sys; "
+                    "spec = importlib.util.spec_from_file_location('sess', sys.argv[1]); "
+                    "mod = importlib.util.module_from_spec(spec); "
+                    "spec.loader.exec_module(mod); "
+                    "assert callable(mod.discover_sessions)"
+                ),
+                str(session_script),
+            ],
             env=env,
             check=False,
             capture_output=True,
             text=True,
         )
-        self.assertEqual(session_help.returncode, 0, session_help.stderr)
+        self.assertEqual(session_import.returncode, 0, session_import.stderr)
 
-        status = subprocess.run(
-            [str(shim), "status", "--json"],
-            env=env,
-            check=False,
-            capture_output=True,
-            text=True,
-        )
+        status = self.inspect_install_status(env, shim)
         self.assertEqual(status.returncode, 0, status.stderr)
         status_data = json.loads(status.stdout)
         self.assertTrue(status_data["installed"])
@@ -949,23 +980,25 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(status_data["cli_shim"]["status"], "ok")
         self.assertEqual({t["harness"] for t in status_data["targets"]}, {"claude"})
 
-        # Installed skill script works on a sample workspace
+        # Installed internal skill module works on a sample workspace
         workspace = root / "sample_ws"
         workspace.mkdir()
         init_script = claude_skill / "scripts" / "initialize_expectations.py"
         init_proc = subprocess.run(
             [
                 sys.executable,
+                "-B",
+                "-c",
+                (
+                    "import importlib.util, sys; from pathlib import Path; "
+                    "spec = importlib.util.spec_from_file_location('init', sys.argv[1]); "
+                    "mod = importlib.util.module_from_spec(spec); "
+                    "spec.loader.exec_module(mod); "
+                    "ws = Path(sys.argv[2]); "
+                    "mod.initialize(ws, 'smoke-rule', 'Run unittest before finishing.', 'Testing', root=ws)"
+                ),
                 str(init_script),
-                ".",
-                "--root",
                 str(workspace),
-                "--category",
-                "Testing",
-                "--subject",
-                "smoke-rule",
-                "--expectation",
-                "Run unittest before finishing.",
             ],
             cwd=str(workspace),
             env=env,
@@ -1164,13 +1197,7 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue(shim.is_file())
 
         # Verify manifest recorded BOTH remote_url and raw_base_url (default curl | sh install)
-        status_proc = subprocess.run(
-            [str(shim), "status", "--json"],
-            env=env,
-            check=False,
-            capture_output=True,
-            text=True,
-        )
+        status_proc = self.inspect_install_status(env, shim)
         self.assertEqual(status_proc.returncode, 0, status_proc.stderr)
         status_data = json.loads(status_proc.stdout)
         self.assertEqual(status_data["source"]["kind"], "remote")

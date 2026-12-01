@@ -132,36 +132,25 @@ class SessionExpectationsTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        disc = self.run_session_cli(
-            "discover", "--project", str(repo), "--harness", "claude", "--format", "json", env=env
-        )
-        self.assertEqual(disc.returncode, 0, disc.stderr)
-        data = json.loads(disc.stdout)
-        self.assertEqual(len(data["sessions"]), 1)
-        self.assertEqual(data["sessions"][0]["harness"], "claude")
-        self.assertEqual(data["sessions"][0]["path"], str(matching_session))
+        sess_mod = _load_session_module()
+        with mock.patch.dict(os.environ, env, clear=True):
+            data = sess_mod.discover_sessions(project=repo, harness="claude")
+            self.assertEqual(len(data["sessions"]), 1)
+            self.assertEqual(data["sessions"][0]["harness"], "claude")
+            self.assertEqual(data["sessions"][0]["path"], str(matching_session))
 
-        # --all-projects includes both
-        disc_all = self.run_session_cli(
-            "discover", "--all-projects", "--harness", "claude", "--format", "json", env=env
-        )
-        self.assertEqual(disc_all.returncode, 0, disc_all.stderr)
-        self.assertEqual(len(json.loads(disc_all.stdout)["sessions"]), 2)
+            # all_projects includes both
+            disc_all = sess_mod.discover_sessions(all_projects=True, harness="claude")
+            self.assertEqual(len(disc_all["sessions"]), 2)
 
-        # read skips isMeta and tool_use noise
-        read_proc = self.run_session_cli(
-            "read", "--project", str(repo), "--harness", "claude", "--format", "json", env=env
-        )
-        self.assertEqual(read_proc.returncode, 0, read_proc.stderr)
-        read_data = json.loads(read_proc.stdout)
-        self.assertEqual(len(read_data["sessions"]), 1)
-        sess = read_data["sessions"][0]
-        self.assertEqual(sess["session_id"], "claude-abc")
-        self.assertEqual(len(sess["turns"]), 2)
-        self.assertEqual(sess["turns"][0]["role"], "user")
-        self.assertIn("--reuse-db", sess["turns"][0]["text"])
-        self.assertEqual(sess["turns"][1]["role"], "assistant")
-        self.assertEqual(sess["turns"][1]["text"], "Got it, using --reuse-db.")
+            # parse_session_file skips isMeta and tool_use noise
+            sess = sess_mod.parse_session_file(Path(data["sessions"][0]["path"]), harness="claude")
+            self.assertEqual(sess["session_id"], "claude-abc")
+            self.assertEqual(len(sess["turns"]), 2)
+            self.assertEqual(sess["turns"][0]["role"], "user")
+            self.assertIn("--reuse-db", sess["turns"][0]["text"])
+            self.assertEqual(sess["turns"][1]["role"], "assistant")
+            self.assertEqual(sess["turns"][1]["text"], "Got it, using --reuse-db.")
 
     def test_discover_and_read_codex_across_codex_home_and_multiple_dot_folders(self):
         root, home, repo, other_repo, env = self.make_sandbox()
@@ -259,16 +248,18 @@ class SessionExpectationsTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        read_proc = self.run_session_cli(
-            "read", "--project", str(repo), "--harness", "codex", "--format", "json", env=env
-        )
-        self.assertEqual(read_proc.returncode, 0, read_proc.stderr)
-        data = json.loads(read_proc.stdout)
-        found_ids = {s["session_id"] for s in data["sessions"]}
+        sess_mod = _load_session_module()
+        with mock.patch.dict(os.environ, env, clear=True):
+            disc = sess_mod.discover_sessions(project=repo, harness="codex")
+            sessions = [
+                sess_mod.parse_session_file(Path(s["path"]), harness=s["harness"])
+                for s in disc["sessions"]
+            ]
+        found_ids = {s["session_id"] for s in sessions}
         self.assertEqual(found_ids, {"codex-work-1", "codex-personal-1", "codex-custom-1"})
 
         # Verify duplicate consecutive event_msg was deduplicated in codex-work-1
-        work_sess = next(s for s in data["sessions"] if s["session_id"] == "codex-work-1")
+        work_sess = next(s for s in sessions if s["session_id"] == "codex-work-1")
         self.assertEqual(len(work_sess["turns"]), 1)
 
     def test_discover_and_read_cursor_and_generic_explicit_paths(self):
@@ -308,23 +299,18 @@ class SessionExpectationsTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        read_proc = self.run_session_cli(
-            "read",
-            "--project",
-            str(repo),
-            "--harness",
-            "cursor",
-            "--path",
-            str(notes_dir),
-            "--format",
-            "json",
-            env=env,
-        )
-        self.assertEqual(read_proc.returncode, 0, read_proc.stderr)
-        data = json.loads(read_proc.stdout)
-        harnesses = {s["harness"] for s in data["sessions"]}
+        sess_mod = _load_session_module()
+        with mock.patch.dict(os.environ, env, clear=True):
+            disc = sess_mod.discover_sessions(
+                project=repo, harness="cursor", explicit_paths=[str(notes_dir)]
+            )
+            sessions = [
+                sess_mod.parse_session_file(Path(s["path"]), harness=s["harness"])
+                for s in disc["sessions"]
+            ]
+        harnesses = {s["harness"] for s in sessions}
         self.assertEqual(harnesses, {"cursor", "generic"})
-        all_texts = [t["text"] for s in data["sessions"] for t in s["turns"]]
+        all_texts = [t["text"] for s in sessions for t in s["turns"]]
         self.assertTrue(any("CSS Modules" in text for text in all_texts))
         self.assertTrue(any("API secrets" in text for text in all_texts))
         self.assertTrue(any("Python stdlib" in text for text in all_texts))
@@ -346,27 +332,23 @@ class SessionExpectationsTests(unittest.TestCase):
         broken_json.write_text("{broken json", encoding="utf-8")
         missing_path = bad_dir / "does-not-exist.jsonl"
 
-        read_proc = self.run_session_cli(
-            "read",
-            "--harness",
-            "generic",
-            "--path",
-            str(mixed_jsonl),
-            "--path",
-            str(broken_json),
-            "--path",
-            str(missing_path),
-            "--format",
-            "json",
-            env=env,
-        )
-        self.assertEqual(read_proc.returncode, 0, read_proc.stderr)
-        data = json.loads(read_proc.stdout)
-        self.assertTrue(any("does not exist" in w for w in data["warnings"]))
-        self.assertTrue(any("Malformed JSON" in w for w in data["warnings"]))
-        self.assertTrue(any("Skipped 2 malformed record(s)" in w for w in data["warnings"]))
+        sess_mod = _load_session_module()
+        with mock.patch.dict(os.environ, env, clear=True):
+            disc = sess_mod.discover_sessions(
+                harness="generic",
+                explicit_paths=[str(mixed_jsonl), str(broken_json), str(missing_path)],
+            )
+            warnings = list(disc["warnings"])
+            sessions = []
+            for entry in disc["sessions"]:
+                parsed = sess_mod.parse_session_file(Path(entry["path"]), harness=entry["harness"])
+                warnings.extend(parsed["warnings"])
+                sessions.append(parsed)
+        self.assertTrue(any("does not exist" in w for w in warnings))
+        self.assertTrue(any("Malformed JSON" in w for w in warnings))
+        self.assertTrue(any("Skipped 2 malformed record(s)" in w for w in warnings))
 
-        mixed_sess = next(s for s in data["sessions"] if s["path"] == str(mixed_jsonl))
+        mixed_sess = next(s for s in sessions if s["path"] == str(mixed_jsonl))
         self.assertEqual(mixed_sess["malformed_lines"], 2)
         self.assertEqual(len(mixed_sess["turns"]), 1)
         self.assertIn("ruff", mixed_sess["turns"][0]["text"])
@@ -378,26 +360,21 @@ class SessionExpectationsTests(unittest.TestCase):
         billing_dir = repo / "apps" / "billing"
         billing_dir.mkdir(parents=True)
 
+        sess_mod = _load_session_module()
+        init_mod = sess_mod._load_initialize_module()
+
         # Seed existing root EXPECTATIONS.md
-        self.assertEqual(
-            self.run_init_cli(
-                str(repo),
-                "--category", "Testing",
-                "--subject", "pytest-reuse-db",
-                "--expectation", "Run pytest with --reuse-db.",
-                env=env,
-            ).returncode,
-            0,
+        init_mod.initialize(
+            repo,
+            subject="pytest-reuse-db",
+            expectation="Run pytest with --reuse-db.",
+            category="Testing",
         )
-        self.assertEqual(
-            self.run_init_cli(
-                str(repo),
-                "--category", "Django",
-                "--subject", "orm-queries",
-                "--expectation", "Use select_related for foreign keys.",
-                env=env,
-            ).returncode,
-            0,
+        init_mod.initialize(
+            repo,
+            subject="orm-queries",
+            expectation="Use select_related for foreign keys.",
+            category="Django",
         )
         root_exp = repo / "EXPECTATIONS.md"
         original_root_content = root_exp.read_text(encoding="utf-8")
@@ -457,19 +434,43 @@ class SessionExpectationsTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        # Also pass a current-session rule via --text
-        suggest_proc = self.run_session_cli(
-            "suggest",
-            "--target",
-            str(repo),
-            "--text",
-            "From now on, never commit secrets or credentials to git.",
-            "--format",
-            "json",
-            env=env,
-        )
-        self.assertEqual(suggest_proc.returncode, 0, suggest_proc.stderr)
-        result = json.loads(suggest_proc.stdout)
+        # Combine current-session text + discovered past Codex session
+        with mock.patch.dict(os.environ, env, clear=True):
+            disc = sess_mod.discover_sessions(project=repo)
+            transcripts = [
+                {
+                    "harness": "current-session",
+                    "session_id": "current",
+                    "path": "<current-session>",
+                    "project_cwd": str(repo),
+                    "modified_at": "",
+                    "turns": [
+                        {
+                            "turn_index": 1,
+                            "role": "user",
+                            "text": "From now on, never commit secrets or credentials to git.",
+                            "timestamp": None,
+                        }
+                    ],
+                    "malformed_lines": 0,
+                    "warnings": [],
+                }
+            ]
+            for entry in disc["sessions"]:
+                transcripts.append(
+                    sess_mod.parse_session_file(
+                        Path(entry["path"]),
+                        harness=entry["harness"],
+                        roles=frozenset({"user"}),
+                    )
+                )
+            result = sess_mod.extract_candidates_from_transcripts(
+                transcripts=transcripts,
+                target_dir=repo,
+                repo_root=repo,
+            )
+            result["sessions_analyzed"] = len(transcripts)
+            result["warnings"] = list(disc["warnings"])
 
         self.assertTrue(result["requires_confirmation"])
         self.assertEqual(result["sessions_analyzed"], 2)
@@ -516,31 +517,21 @@ class SessionExpectationsTests(unittest.TestCase):
         self.assertFalse((billing_dir / "EXPECTATIONS.md").exists())
 
         # Markdown output also includes explicit confirmation notice and provenance
-        md_proc = self.run_session_cli(
-            "suggest",
-            "--target",
-            str(repo),
-            "--text",
-            "From now on, never commit secrets or credentials to git.",
-            env=env,
-        )
-        self.assertEqual(md_proc.returncode, 0, md_proc.stderr)
-        self.assertIn("No `EXPECTATIONS.md` files were modified.", md_proc.stdout)
-        self.assertIn("potential override of `EXPECTATIONS.md`", md_proc.stdout)
-        self.assertIn("Skipped Duplicates", md_proc.stdout)
+        md_output = sess_mod.format_suggestions_markdown(result)
+        self.assertIn("No `EXPECTATIONS.md` files were modified.", md_output)
+        self.assertIn("potential override of `EXPECTATIONS.md`", md_output)
+        self.assertIn("Skipped Duplicates", md_output)
 
         # 6. Explicit accept/reject flow: accept only the billing override, reject the CSS candidate
         accepted = override_cand
         rejected = next(c for c in new_cands if c["category"] == "CSS")
 
-        apply_proc = self.run_init_cli(
-            str(repo / accepted["scope"]),
-            "--category", accepted["category"],
-            "--subject", accepted["subject"],
-            "--expectation", accepted["expectation"],
-            env=env,
+        init_mod.initialize(
+            repo / accepted["scope"],
+            subject=accepted["subject"],
+            expectation=accepted["expectation"],
+            category=accepted["category"],
         )
-        self.assertEqual(apply_proc.returncode, 0, apply_proc.stderr)
 
         # Accepted candidate was written; rejected candidate was never written
         self.assertTrue((billing_dir / "EXPECTATIONS.md").is_file())
@@ -558,19 +549,30 @@ class SessionExpectationsTests(unittest.TestCase):
         invoice_file.write_text("# invoices\n", encoding="utf-8")
         global_file = home / ".expectations" / "EXPECTATIONS.md"
 
-        suggest_proc = self.run_session_cli(
-            "suggest",
-            "--target", str(repo),
-            "--no-discover",
-            "--global-file", str(global_file),
-            "--text", "In billing, always use Decimal for currency values.",
-            "--text", "In apps/billing/services/invoices.py, always wrap writes in transaction.atomic().",
-            "--text", "Never zip or compress files.",
-            "--format", "json",
-            env=env,
+        sess_mod = _load_session_module()
+        transcripts = [
+            {
+                "harness": "current-session",
+                "session_id": "current",
+                "path": "<current-session>",
+                "project_cwd": str(repo),
+                "modified_at": "",
+                "turns": [
+                    {"turn_index": 1, "role": "user", "text": "In billing, always use Decimal for currency values.", "timestamp": None},
+                    {"turn_index": 2, "role": "user", "text": "In apps/billing/services/invoices.py, always wrap writes in transaction.atomic().", "timestamp": None},
+                    {"turn_index": 3, "role": "user", "text": "Never zip or compress files.", "timestamp": None},
+                ],
+                "malformed_lines": 0,
+                "warnings": [],
+            }
+        ]
+        data = sess_mod.extract_candidates_from_transcripts(
+            transcripts=transcripts,
+            target_dir=repo,
+            repo_root=repo,
+            global_file=global_file,
         )
-        self.assertEqual(suggest_proc.returncode, 0, suggest_proc.stderr)
-        data = json.loads(suggest_proc.stdout)
+        data["sessions_analyzed"] = len(transcripts)
 
         # Must require BOTH accept/reject and global-vs-per-app scope confirmation, and write nothing
         self.assertTrue(data["requires_confirmation"])
@@ -592,17 +594,9 @@ class SessionExpectationsTests(unittest.TestCase):
         self.assertIn("global", zip_cand["scope_options"])
 
         # Markdown output explicitly reminds the user to confirm global vs per-app/per-project scope
-        md_proc = self.run_session_cli(
-            "suggest",
-            "--target", str(repo),
-            "--no-discover",
-            "--global-file", str(global_file),
-            "--text", "Never zip or compress files.",
-            env=env,
-        )
-        self.assertEqual(md_proc.returncode, 0, md_proc.stderr)
-        self.assertIn("globally", md_proc.stdout)
-        self.assertIn("Scope choices (ask user before writing)", md_proc.stdout)
+        md_out = sess_mod.format_suggestions_markdown(data)
+        self.assertIn("globally", md_out)
+        self.assertIn("Scope choices (ask user before writing)", md_out)
 
     def test_skill_markdown_documents_session_suggestion_and_explicit_confirmation(self):
         skill_text = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
@@ -852,46 +846,69 @@ class SessionExpectationsTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        # Discover for api_repo excludes wrong_cwd_session and v2_session
-        disc = self.run_session_cli(
-            "discover", "--project", str(api_repo), "--harness", "claude", "--format", "json", env=env
-        )
-        self.assertEqual(disc.returncode, 0, disc.stderr)
-        disc_data = json.loads(disc.stdout)
-        self.assertEqual([Path(s["path"]).name for s in disc_data["sessions"]], ["real-api.jsonl"])
+        sess_mod = _load_session_module()
+        with mock.patch.dict(os.environ, env, clear=True):
+            # Discover for api_repo excludes wrong_cwd_session and v2_session
+            disc_data = sess_mod.discover_sessions(project=api_repo, harness="claude")
+            self.assertEqual([Path(s["path"]).name for s in disc_data["sessions"]], ["real-api.jsonl"])
 
-        # Read output must redact ALL secrets
-        read_proc = self.run_session_cli(
-            "read", "--project", str(api_repo), "--harness", "claude", "--format", "json", env=env
-        )
-        self.assertEqual(read_proc.returncode, 0, read_proc.stderr)
-        for secret in secret_samples:
-            self.assertNotIn(secret, read_proc.stdout)
-        self.assertIn("[REDACTED", read_proc.stdout)
+            # Parsed session output must redact ALL secrets
+            parsed_sessions = [
+                sess_mod.parse_session_file(Path(s["path"]), harness=s["harness"])
+                for s in disc_data["sessions"]
+            ]
+            read_json = json.dumps({"sessions": parsed_sessions})
+            for secret in secret_samples:
+                self.assertNotIn(secret, read_json)
+            self.assertIn("[REDACTED", read_json)
 
-        # Suggest output (both candidate expectation and provenance snippet) must redact ALL secrets
-        suggest_proc = self.run_session_cli(
-            "suggest",
-            "--target", str(api_repo),
-            "--project", str(api_repo),
-            "--harness", "claude",
-            "--text", f"Never commit token={secret_samples[1]} or {secret_samples[0]} in code.",
-            "--format", "json",
-            env=env,
-        )
-        self.assertEqual(suggest_proc.returncode, 0, suggest_proc.stderr)
-        for secret in secret_samples:
-            self.assertNotIn(secret, suggest_proc.stdout)
-        self.assertIn("[REDACTED", suggest_proc.stdout)
+            # Suggest output (both candidate expectation and provenance snippet) must redact ALL secrets
+            transcripts = [
+                {
+                    "harness": "current-session",
+                    "session_id": "current",
+                    "path": "<current-session>",
+                    "project_cwd": str(api_repo),
+                    "modified_at": "",
+                    "turns": [
+                        {
+                            "turn_index": 1,
+                            "role": "user",
+                            "text": f"Never commit token={secret_samples[1]} or {secret_samples[0]} in code.",
+                            "timestamp": None,
+                        }
+                    ],
+                    "malformed_lines": 0,
+                    "warnings": [],
+                },
+                *parsed_sessions,
+            ]
+            suggestion_result = sess_mod.extract_candidates_from_transcripts(
+                transcripts=transcripts,
+                target_dir=api_repo,
+                repo_root=api_repo,
+            )
+            suggest_json = json.dumps(suggestion_result)
+            for secret in secret_samples:
+                self.assertNotIn(secret, suggest_json)
+            self.assertIn("[REDACTED", suggest_json)
 
-        # 3. --all-projects emits an explicit warning in both stderr and JSON warnings
-        all_proc = self.run_session_cli(
-            "discover", "--all-projects", "--harness", "claude", "--format", "json", env=env
-        )
-        self.assertEqual(all_proc.returncode, 0, all_proc.stderr)
-        self.assertIn("--all-projects", all_proc.stderr)
-        all_data = json.loads(all_proc.stdout)
-        self.assertTrue(any("--all-projects" in w for w in all_data["warnings"]))
+            # 3. all_projects emits an explicit warning in warnings
+            all_data = sess_mod.discover_sessions(all_projects=True, harness="claude")
+            self.assertTrue(any("all_projects" in w for w in all_data["warnings"]))
+
+    def test_session_script_rejects_removed_cli_commands(self):
+        _, _, repo, _, env = self.make_sandbox()
+        for args in (
+            ("discover", "--project", str(repo)),
+            ("read", "--project", str(repo)),
+            ("suggest", "--target", str(repo)),
+            ("--help",),
+        ):
+            with self.subTest(args=args):
+                proc = self.run_session_cli(*args, env=env)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("no CLI interface", proc.stderr)
 
 
 if __name__ == "__main__":

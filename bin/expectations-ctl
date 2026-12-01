@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Multi-harness installer, uninstaller, and status controller for expectations."""
+"""Multi-harness installer, updater, and uninstaller for expectations."""
 
 from __future__ import annotations
 
@@ -808,15 +808,12 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_status(args: argparse.Namespace) -> int:
-    store_dir = get_store_dir()
-    manifest = load_manifest(store_dir)
+def get_install_status(store_dir: Path | None = None) -> dict[str, Any]:
+    """Return current installation state and target ownership health (internal helper)."""
+    resolved_store = store_dir or get_store_dir()
+    manifest = load_manifest(resolved_store)
     if manifest is None:
-        if args.json:
-            print(json.dumps({"installed": False, "store_dir": str(store_dir)}, indent=2))
-        else:
-            print(f"Status: not installed (store: {store_dir})")
-        return 0
+        return {"installed": False, "store_dir": str(resolved_store)}
 
     cli_shim_entry = manifest.get("cli_shim")
     cli_status = None
@@ -837,39 +834,21 @@ def cmd_status(args: argparse.Namespace) -> int:
             }
         )
 
-    if args.json:
-        report = {
-            "installed": True,
-            "version": manifest.get("version"),
-            "mode": manifest.get("mode"),
-            "editable": manifest.get("editable"),
-            "source": manifest.get("source"),
-            "store_dir": str(store_dir),
-            "cli_shim": {
-                "path": cli_shim_entry.get("path") if cli_shim_entry else None,
-                "mode": cli_shim_entry.get("mode") if cli_shim_entry else None,
-                "status": cli_status,
-                "detail": cli_error,
-            },
-            "targets": target_statuses,
-        }
-        print(json.dumps(report, indent=2))
-        return 0
-
-    source = manifest.get("source", {})
-    source_display = source.get("path") or source.get("remote_url") or source.get("raw_base_url") or "unknown"
-    commit_or_ref = source.get("git_commit") or source.get("git_ref") or "uncommitted"
-    print(f"Status:   installed ({PACKAGE_NAME} {manifest.get('version', 'unknown')})")
-    print(f"Mode:     {manifest.get('mode')} (editable={manifest.get('editable')})")
-    print(f"Source:   {source_display} (commit={commit_or_ref})")
-    print(f"Store:    {store_dir}")
-    if cli_shim_entry:
-        suffix = f" ({cli_error})" if cli_error else ""
-        print(f"CLI shim: {cli_shim_entry['path']} [{cli_status}]{suffix}")
-    for item in target_statuses:
-        suffix = f" ({item['detail']})" if item["detail"] else ""
-        print(f"Target [{item['harness']}]: {item['path']} [{item['status']}]{suffix}")
-    return 0
+    return {
+        "installed": True,
+        "version": manifest.get("version"),
+        "mode": manifest.get("mode"),
+        "editable": manifest.get("editable"),
+        "source": manifest.get("source"),
+        "store_dir": str(resolved_store),
+        "cli_shim": {
+            "path": cli_shim_entry.get("path") if cli_shim_entry else None,
+            "mode": cli_shim_entry.get("mode") if cli_shim_entry else None,
+            "status": cli_status,
+            "detail": cli_error,
+        },
+        "targets": target_statuses,
+    }
 
 
 def self_validate_payload(source_root: Path) -> tuple[str, Path, Path]:
@@ -879,7 +858,19 @@ def self_validate_payload(source_root: Path) -> tuple[str, Path, Path]:
     session_script = skill_dir / "scripts" / "session_expectations.py"
 
     script_check = subprocess.run(
-        [sys.executable, str(script), "--print-global-instruction"],
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            (
+                "import importlib.util, sys; "
+                "spec = importlib.util.spec_from_file_location('init_mod', sys.argv[1]); "
+                "mod = importlib.util.module_from_spec(spec); "
+                "spec.loader.exec_module(mod); "
+                "print(mod.format_global_instruction('generic'))"
+            ),
+            str(script),
+        ],
         check=False,
         capture_output=True,
         text=True,
@@ -890,7 +881,19 @@ def self_validate_payload(source_root: Path) -> tuple[str, Path, Path]:
         )
 
     session_check = subprocess.run(
-        [sys.executable, str(session_script), "--help"],
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            (
+                "import importlib.util, sys; "
+                "spec = importlib.util.spec_from_file_location('sess_mod', sys.argv[1]); "
+                "mod = importlib.util.module_from_spec(spec); "
+                "spec.loader.exec_module(mod); "
+                "assert callable(mod.discover_sessions)"
+            ),
+            str(session_script),
+        ],
         check=False,
         capture_output=True,
         text=True,
@@ -1283,7 +1286,7 @@ def cmd_update(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="expectations-ctl",
-        description="Install, inspect, and uninstall the expectations skill across agent harnesses.",
+        description="Install, update, and uninstall the expectations skill across agent harnesses.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -1335,17 +1338,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Remove targets even if ownership verification detects user modifications.",
     )
     uninstall_parser.set_defaults(func=cmd_uninstall)
-
-    status_parser = subparsers.add_parser(
-        "status",
-        help="Show current installation state and target health.",
-    )
-    status_parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Output status as JSON.",
-    )
-    status_parser.set_defaults(func=cmd_status)
 
     update_parser = subparsers.add_parser(
         "update",
