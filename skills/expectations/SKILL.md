@@ -1,73 +1,144 @@
 ---
 name: expectations
-description: Use when the user says to add something to expectations, record an expectation, initialize folder expectations, change or remove a scoped expectation, resolve or list expectations, validate expectation syntax or precedence, suggest or extract expectations from the current conversation or past sessions, or request the expectations system prompt.
+description: Use when the user says to add something to expectations, record an expectation, initialize folder expectations, change or remove a scoped expectation, resolve or list expectations, validate expectation syntax or precedence, audit or split mixed expectations, suggest or extract expectations from the current conversation or past sessions, or request the expectations system prompt.
 ---
 
 # Expectations
 
-Create and maintain mandatory, folder-scoped `EXPECTATIONS.md` files. Expectations accumulate from repository root to the target directory; the closest value for the same subject wins. Keep large files readable by grouping rules under Markdown `##` categories.
+Create and maintain mandatory, hierarchically scoped `EXPECTATIONS.md` files across a single user-wide global base and per-project/per-app directories.
+
+**Resolution order (broadest to most specific):**
+`global base (~/.expectations/EXPECTATIONS.md or $XDG_CONFIG_HOME/expectations/EXPECTATIONS.md)` -> `repository root (EXPECTATIONS.md)` -> `intermediate directories` -> `nearest owning app / working directory`.
+
+Distinct `kebab-case` subjects accumulate across layers; when the same subject appears more than once, the closest (most specific) expectation wins. Keep large files readable by grouping rules under Markdown `##` categories.
+
+## Startup Index (Mandatory — Once Per Session Load)
+
+The **very first time** the `/expectations` skill is loaded in a session, run a **one-time** startup index before deciding to add, create, append, override, or move any expectation:
+
+```bash
+python3 <skill-directory>/scripts/initialize_expectations.py index <repo-root>
+```
+
+- Run this **once per session load** — do not re-run it repeatedly on every turn.
+- The index maps **both** the user's global `EXPECTATIONS.md` and every per-project / per-app `EXPECTATIONS.md` across the working tree (relative scopes, categories, subjects, rule counts), detects app/package boundaries, and surfaces scoping health alerts (misplaced rules or mixed-app files).
+- Use this map to know where every file lives before touching anything.
+
+## Mandatory Ask-Before-Write Scope Decision (HARD REQUIREMENT)
+
+**HARD REQUIREMENT — NOT A SUGGESTION:** Whenever you are about to write or suggest a new expectation, you **MUST** explicitly ask the user whether it should be placed **globally** (in the user's home-directory `EXPECTATIONS.md`, applying to every project on this machine) or **per-app / per-project** (in the nearest owning app/project directory). **NEVER silently choose a level.**
+
+- Example: if the user says *"never zip or compress a file"*, ask:
+  > *"Do you want that global so no project on your machine can zip files, or just for this project?"* (or for the specific owning app folder, such as `apps/billing/`).
+- Only skip asking if the user already explicitly stated the exact level in the same request (for example, *"add a global expectation..."* or *"add this to `apps/billing/EXPECTATIONS.md`"*).
+- Do not write to either the global `EXPECTATIONS.md` or any project/app `EXPECTATIONS.md` until the user confirms the scope.
+
+## Hierarchical Placement Rule (Nearest Owning App — Never Dump at Root)
+
+When placing a per-project or per-app expectation, **walk the folder tree and place each `EXPECTATIONS.md` in the nearest app/project subdirectory that actually owns the context — NEVER the repository root when the context belongs to a specific app.**
+
+- Always run `locate` before writing when the owning folder is not already obvious:
+
+```bash
+python3 <skill-directory>/scripts/initialize_expectations.py locate <target-path> --subject <subject> --text "<expectation>"
+```
+
+- The helper detects app, package, and subsystem boundaries automatically:
+  - Children of container folders (`apps/<name>`, `packages/<name>`, `services/<name>`, `modules/<name>`, `libs/<name>`, `crates/<name>`, etc.)
+  - Directories with project/app markers (`apps.py`, `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `setup.py`, `Gemfile`, `pom.xml`, etc.)
+  - Existing subfolder `EXPECTATIONS.md` files
+- **Large multi-app repositories (e.g., 30–40 complex apps):**
+  - **Global (`--global`):** Machine-wide personal/workflow rules that apply to every project on the machine (`~/.expectations/EXPECTATIONS.md` or `$XDG_CONFIG_HOME/expectations/EXPECTATIONS.md`, shared across Claude Code, Codex, and Cursor).
+  - **Repository root (`EXPECTATIONS.md`):** Strictly cross-cutting repo-wide standards (migrations policy, logging format, security, test runners). Never dump app-specific rules here.
+  - **Intermediate container (`apps/EXPECTATIONS.md`, `services/EXPECTATIONS.md`):** Shared layer conventions that genuinely apply to every app underneath.
+  - **Nearest owning app (`apps/billing/EXPECTATIONS.md`):** All app-specific rules and overrides. Sibling apps (e.g., `apps/inventory/`) remain completely isolated from `apps/billing/`.
+  - Override an inherited global, root, or parent rule by writing an explicit rule with the exact same `kebab-case` subject in the narrower folder (no special tombstone syntax).
+- **Flat or small repositories (e.g., single JS/TS package):**
+  - Keep project-wide rules in the repository root `EXPECTATIONS.md`, grouped under `##` categories (`TypeScript`, `CSS`, `Testing`, `Build`), and add subfolder files only where a subtree genuinely diverges (`src/legacy/`, `tests/`, `scripts/`).
 
 ## Capture an Expectation
 
 When the user says to add, change, or override an expectation:
 
-1. Use the current working directory unless the user names another scope.
-2. Run `resolve` on the target directory first to inspect inherited subjects and categories.
-3. Reuse the exact parent `kebab-case` subject when overriding an inherited rule, and avoid duplicating rules already inherited unchanged.
-4. Choose a concise Markdown category that groups related rules, such as `CSS`, `TypeScript`, `Django`, or `Testing`.
-5. Convert the request into a concise `kebab-case` subject and a mandatory, single-line expectation.
-6. Reuse an existing subject when changing the same behavior; move it to a new category when clearer.
-7. Keep the intended rule without adding rationale, history, examples, warnings, metadata, or implementation advice.
-8. Ask only when the target directory, category, or intended rule is genuinely ambiguous.
-9. Show the exact bullet added, replaced, moved, or removed.
+1. Ensure the one-time **Startup Index** has run in this session.
+2. Run `locate` on the current/named target with the candidate rule to identify the tightest owning app/project directory (refusing root dumping for app-owned rules).
+3. **Ask the user to confirm the scope** (global vs. per-app/per-project — HARD REQUIREMENT above) unless they already explicitly specified it.
+4. Run `resolve` on the target directory to inspect inherited expectations from global base -> repo root -> target.
+5. Reuse the exact parent `kebab-case` subject when overriding an inherited rule, and avoid duplicating rules already inherited unchanged.
+6. Choose a concise Markdown category (`CSS`, `TypeScript`, `Django`, `Testing`, etc.), a concise `kebab-case` subject, and a mandatory single-line expectation without rationale, history, examples, warnings, or metadata.
+7. Write the rule using `initialize_expectations.py` (with `--global` for global rules, or `--strict-scope` on project/app writes to guard against root dumping).
+8. Show the exact bullet added, replaced, moved, or removed, along with its file path and governed scope.
 
-## Scope Placement Guidance
+## Active Maintenance & Scoping Pass
 
-Choose the narrowest directory that accurately covers the rule's intent:
+The skill and model proactively own keeping the expectation layout clean, accurate, and scalable as work proceeds:
 
-- **Large multi-app repositories (e.g., 30–40 Django apps):**
-  - Put cross-cutting org/repo standards in the repository root `EXPECTATIONS.md` (e.g., migrations, logging, security, test runners).
-  - Put shared domain/layer conventions in intermediate grouping directories (e.g., `apps/EXPECTATIONS.md` or `services/EXPECTATIONS.md`) when they apply to multiple apps.
-  - Put app-specific rules and overrides in that app's directory (e.g., `apps/billing/EXPECTATIONS.md`). Sibling apps (e.g., `apps/inventory/`) remain completely isolated from `apps/billing/` overrides.
-  - Override an inherited subject by writing an explicit rule with the exact same `kebab-case` subject in the narrower folder (no special tombstone syntax).
-- **Flat or small repositories (e.g., JavaScript/TypeScript packages):**
-  - Keep most rules in the repository root `EXPECTATIONS.md`, grouped cleanly under `##` categories (`TypeScript`, `CSS`, `Testing`, `Build`).
-  - Add subfolder `EXPECTATIONS.md` files only where a subtree genuinely diverges (e.g., `src/legacy/`, `tests/`, `scripts/`).
-
-## Workflow
-
-1. Resolve the requested target directory. Use the current working directory only when the user did not name another location. Stop if the target is ambiguous.
-2. Inspect inherited expectations first:
+1. **Audit for drift, misplaced rules, and mixed-app files:**
 
 ```bash
-python3 <skill-directory>/scripts/initialize_expectations.py resolve <target-directory>
+python3 <skill-directory>/scripts/initialize_expectations.py audit <repo-root>
 ```
 
-3. Express each expectation as a category, `kebab-case-subject`, and mandatory expectation. Ask for a subject when the intended override boundary is unclear.
-4. Add or update the rule:
+2. **Watch for:**
+   - **Mixed-app files** (especially a root-level or parent `EXPECTATIONS.md` containing rules from multiple apps).
+   - **Misplaced app-specific rules** sitting at the repository root, in a parent container folder, or inside the wrong sibling app.
+   - **Outdated or obsolete rules** that contradict current code or are no longer relevant.
+   - **Redundant child rules** that duplicate an identical parent/global rule.
+   - **Empty `EXPECTATIONS.md` files** with 0 rules.
+3. **Break apart and relocate mixed or misplaced rules cleanly** using atomic `relocate` (writes targets first so no rule is ever lost, prunes empty categories, and removes empty source files automatically unless `--keep-empty-source` is passed):
 
 ```bash
-python3 <skill-directory>/scripts/initialize_expectations.py <target-directory> --category <category> --subject <subject> --expectation <expectation>
+# Move specific subjects from root to an owning app directory
+python3 <skill-directory>/scripts/initialize_expectations.py relocate --from <repo-root> --to <repo-root>/apps/billing --subject billing-decimal --subject invoice-atomic
+
+# Split a mixed root EXPECTATIONS.md across multiple owning apps in one shot
+python3 <skill-directory>/scripts/initialize_expectations.py relocate --from <repo-root> \
+  --map billing-decimal=<repo-root>/apps/billing \
+  --map inventory-sku=<repo-root>/apps/inventory \
+  --map shipping-rates=<repo-root>/apps/shipping
 ```
 
-5. Additional maintenance commands (all accept optional `--root <dir>` for non-Git workspaces):
+4. Report every relocated, updated, or removed rule clearly to the user.
+
+## Workflow Commands
+
+All project commands accept optional `--root <dir>` (for non-Git workspaces) and `--global-file <path>` (or `EXPECTATIONS_GLOBAL_FILE`):
 
 ```bash
-# Resolve effective rules with provenance (markdown or json)
-python3 <skill-directory>/scripts/initialize_expectations.py resolve <file-or-dir> --format json
+# 1. One-time startup index (run once per session load)
+python3 <skill-directory>/scripts/initialize_expectations.py index [repo-root] [--format json]
 
-# Validate all EXPECTATIONS.md files in a repo or subtree
+# 2. Locate the tightest owning app/project directory (prevents root dumping)
+python3 <skill-directory>/scripts/initialize_expectations.py locate <target-path> [--subject <subject>] [--text "<rule>"] [--format json]
+
+# 3. Resolve effective merged rules (global -> repo root -> target) with provenance
+python3 <skill-directory>/scripts/initialize_expectations.py resolve <file-or-dir> [--format json]
+
+# 4a. Add or update a per-app / per-project rule (use --strict-scope to refuse root dumping)
+python3 <skill-directory>/scripts/initialize_expectations.py <target-directory> --category <category> --subject <subject> --expectation "<expectation>" --strict-scope
+
+# 4b. Add or update a global cross-project rule (~/.expectations/EXPECTATIONS.md)
+python3 <skill-directory>/scripts/initialize_expectations.py --global --category <category> --subject <subject> --expectation "<expectation>"
+
+# 5. Audit for misplaced, mixed-app, redundant, or empty expectations
+python3 <skill-directory>/scripts/initialize_expectations.py audit [repo-root] [--format json]
+
+# 6. Split or relocate subjects atomically between EXPECTATIONS.md files (supports 'global')
+python3 <skill-directory>/scripts/initialize_expectations.py relocate --from <source-dir> --to <target-dir> --subject <subject>
+python3 <skill-directory>/scripts/initialize_expectations.py relocate --from <source-dir> --map <subject1>=<app1-dir> --map <subject2>=<app2-dir>
+
+# 7. Validate all EXPECTATIONS.md files (global + repo/subtree)
 python3 <skill-directory>/scripts/initialize_expectations.py validate [path]
 
-# Surgically remove a subject and prune empty categories
+# 8. Surgically remove a subject and prune empty categories (add --prune-empty to remove empty file)
 python3 <skill-directory>/scripts/initialize_expectations.py remove <target-directory> --subject <subject>
+python3 <skill-directory>/scripts/initialize_expectations.py remove --global --subject <subject>
 
-# List all EXPECTATIONS.md files and rule counts across a repo
-python3 <skill-directory>/scripts/initialize_expectations.py list [repo-root]
+# 9. List all EXPECTATIONS.md files and rule counts across a repo
+python3 <skill-directory>/scripts/initialize_expectations.py list [repo-root] [--json]
 ```
 
-6. If any command fails, report the error and stop. Do not rewrite malformed files, infer duplicate precedence, or bypass validation.
-7. The script sorts categories and rules, consolidating moved subjects into their new category. Report the created or updated file, its governed subtree, and the changed subject. Do not print the global instruction during ordinary updates.
+If any command fails, report the error and stop. Do not rewrite malformed files, infer duplicate precedence, or bypass validation. Do not print the global instruction during ordinary updates.
 
 ## Suggest Expectations from Current or Past Sessions
 
@@ -84,18 +155,18 @@ python3 <skill-directory>/scripts/session_expectations.py discover --project <re
 python3 <skill-directory>/scripts/session_expectations.py read --project <repo-root> --limit 5
 python3 <skill-directory>/scripts/session_expectations.py read --path <session-file-or-dir>
 
-# Extract candidate expectations and compare against existing resolved EXPECTATIONS.md (read-only)
+# Extract candidate expectations using hierarchical nearest-app placement (read-only)
 python3 <skill-directory>/scripts/session_expectations.py suggest --target <target-directory>
 python3 <skill-directory>/scripts/session_expectations.py suggest --target <target-directory> --path <session-file-or-dir> --format json
 ```
 
-3. **Compare against existing resolved rules** (`initialize_expectations.py resolve`) to avoid duplicating already-active expectations and to clearly flag any candidate that would override an inherited or existing rule.
+3. **Compare against existing resolved rules** (`initialize_expectations.py resolve`, including the global base layer) to avoid duplicating already-active expectations and to clearly flag any candidate that would override an inherited or existing rule.
 4. **Present suggested candidates clearly** before writing anything. For each candidate, show:
-   - Suggested target folder scope (for example, `EXPECTATIONS.md` or `apps/billing/EXPECTATIONS.md`)
+   - Scope choices to confirm (`global` vs. nearest owning app/project folder such as `apps/billing/EXPECTATIONS.md`)
    - `## Category`
    - Backticked `kebab-case` subject and concise single-line expectation text
    - Brief provenance (current session or past session/turn it came from), plus whether it is `new` or a `potential override` of an existing rule
-5. **Always require explicit user accept/reject before writing.** Never silently auto-write suggested expectations to any `EXPECTATIONS.md` file. Wait for the user to accept, edit, or reject specific candidates, then write only the accepted ones using `initialize_expectations.py`.
+5. **Always require explicit user accept/reject AND scope confirmation before writing.** Never silently auto-write suggested expectations to the global `EXPECTATIONS.md` or any project `EXPECTATIONS.md` file. Wait for the user to accept, edit, or reject specific candidates and confirm whether each accepted rule is global or per-app/per-project, then write only the accepted ones using `initialize_expectations.py`.
 
 ## Opt-In Global Discovery Instruction
 
@@ -123,7 +194,7 @@ Global discovery is **strictly opt-in** and is never injected automatically duri
 
 - Use the script rather than hand-editing a generated file; it keeps categories and rules sorted as the file grows.
 - Stop when an applicable expectation is unreadable, ambiguous, contradictory, conflicts with a higher-priority instruction, or cannot be delivered to a delegated agent.
-- A repository with no applicable `EXPECTATIONS.md` has no scoped expectations and may proceed normally.
+- A repository with no applicable `EXPECTATIONS.md` (and no global `EXPECTATIONS.md`) has no scoped expectations and may proceed normally.
 - Never modify global instructions automatically. The user copies the displayed block into their agent harness's global instruction file (such as `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, Cursor User Rules, or their main system prompt) only when they explicitly request it.
 
 ## Example
@@ -135,4 +206,4 @@ Global discovery is **strictly opt-in** and is never injected automatically duri
 - `retired-api-key`: Treat the retired key as nonexistent and add no handling for it.
 ```
 
-A deeper `comments` subject replaces the parent `comments` subject for that subtree. The unrelated `retired-api-key` expectation remains active.
+A deeper `comments` subject replaces the global or parent `comments` subject for that subtree. The unrelated `retired-api-key` expectation remains active.

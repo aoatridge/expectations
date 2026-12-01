@@ -1095,6 +1095,29 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(list(tmp_dir.iterdir()), [])
         self.assertEqual(snapshot_tree(home), before)
 
+    def test_uninstall_never_deletes_user_global_expectations_file(self):
+        _, home, env = self.make_sandbox()
+        (home / ".claude").mkdir()
+        global_exp = home / ".expectations" / "EXPECTATIONS.md"
+        global_exp.parent.mkdir(parents=True)
+        global_content = (
+            "# Expectations\n\n"
+            "## Files\n\n"
+            "- `no-zip`: Never zip or compress files.\n"
+        )
+        global_exp.write_text(global_content, encoding="utf-8")
+        before = snapshot_tree(home)
+
+        install = self.run_ctl(["install", "--yes"], env)
+        self.assertEqual(install.returncode, 0, install.stderr)
+        shim = home / ".local" / "bin" / "expectations-ctl"
+
+        uninstall = self.run_ctl_at(shim, ["uninstall"], env)
+        self.assertEqual(uninstall.returncode, 0, uninstall.stderr)
+        self.assertTrue(global_exp.is_file())
+        self.assertEqual(global_exp.read_text(encoding="utf-8"), global_content)
+        self.assertEqual(snapshot_tree(home), before)
+
 
 if __name__ == "__main__":
     unittest.main()

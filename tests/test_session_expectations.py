@@ -540,6 +540,61 @@ class SessionExpectationsTests(unittest.TestCase):
         self.assertNotIn(rejected["subject"], billing_text)
         self.assertNotIn(rejected["subject"], root_exp.read_text(encoding="utf-8"))
 
+    def test_suggest_uses_nearest_app_placement_and_requires_scope_confirmation(self):
+        _, home, repo, _, env = self.make_sandbox()
+        billing_services = repo / "apps" / "billing" / "services"
+        billing_services.mkdir(parents=True)
+        (repo / "apps" / "billing" / "apps.py").write_text("# billing\n", encoding="utf-8")
+        invoice_file = billing_services / "invoices.py"
+        invoice_file.write_text("# invoices\n", encoding="utf-8")
+        global_file = home / ".expectations" / "EXPECTATIONS.md"
+
+        suggest_proc = self.run_session_cli(
+            "suggest",
+            "--target", str(repo),
+            "--no-discover",
+            "--global-file", str(global_file),
+            "--text", "In billing, always use Decimal for currency values.",
+            "--text", "In apps/billing/services/invoices.py, always wrap writes in transaction.atomic().",
+            "--text", "Never zip or compress files.",
+            "--format", "json",
+            env=env,
+        )
+        self.assertEqual(suggest_proc.returncode, 0, suggest_proc.stderr)
+        data = json.loads(suggest_proc.stdout)
+
+        # Must require BOTH accept/reject and global-vs-per-app scope confirmation, and write nothing
+        self.assertTrue(data["requires_confirmation"])
+        self.assertTrue(data["requires_scope_confirmation"])
+        self.assertFalse(global_file.exists())
+        self.assertFalse((repo / "EXPECTATIONS.md").exists())
+        self.assertFalse((repo / "apps" / "billing" / "EXPECTATIONS.md").exists())
+
+        by_text = {c["expectation"]: c for c in data["candidates"]}
+        billing_name_cand = next(v for k, v in by_text.items() if "Decimal" in k)
+        billing_path_cand = next(v for k, v in by_text.items() if "transaction.atomic" in k)
+        zip_cand = next(v for k, v in by_text.items() if "zip" in k.lower())
+
+        # Both app-specific rules placed in nearest owning app apps/billing (not root or deep subfolder)
+        self.assertEqual(billing_name_cand["scope"], "apps/billing")
+        self.assertEqual(billing_path_cand["scope"], "apps/billing")
+        self.assertIn("global", billing_name_cand["scope_options"])
+        self.assertIn("apps/billing", billing_name_cand["scope_options"])
+        self.assertIn("global", zip_cand["scope_options"])
+
+        # Markdown output explicitly reminds the user to confirm global vs per-app/per-project scope
+        md_proc = self.run_session_cli(
+            "suggest",
+            "--target", str(repo),
+            "--no-discover",
+            "--global-file", str(global_file),
+            "--text", "Never zip or compress files.",
+            env=env,
+        )
+        self.assertEqual(md_proc.returncode, 0, md_proc.stderr)
+        self.assertIn("globally", md_proc.stdout)
+        self.assertIn("Scope choices (ask user before writing)", md_proc.stdout)
+
     def test_skill_markdown_documents_session_suggestion_and_explicit_confirmation(self):
         skill_text = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("session_expectations.py", skill_text)

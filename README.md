@@ -36,7 +36,7 @@ expectations-ctl uninstall
 
 (If `~/.local/bin` is not yet on your `PATH`, run `~/.local/bin/expectations-ctl uninstall`.)
 
-`uninstall` verifies ownership (symlink targets / SHA-256 hashes) and removes every file, symlink, manifest, and empty directory created by the installer — including any custom or multi-instance folders — in one command. It fails closed if a managed target was repointed or edited by hand (pass `--force` to override), and never modifies user prompt files (`CLAUDE.md`, `AGENTS.md`, etc.) or project `EXPECTATIONS.md` files.
+`uninstall` verifies ownership (symlink targets / SHA-256 hashes) and removes every file, symlink, manifest, and empty directory created by the installer — including any custom or multi-instance folders — in one command. It fails closed if a managed target was repointed or edited by hand (pass `--force` to override), and never modifies user prompt files (`CLAUDE.md`, `AGENTS.md`, etc.), your global `~/.expectations/EXPECTATIONS.md`, or any project `EXPECTATIONS.md` files.
 
 ```sh
 # Inspect installation status or preview uninstall
@@ -56,13 +56,43 @@ When developing locally inside a clone of this repository, `./install.sh` uses y
 
 ## How `EXPECTATIONS.md` Works
 
-Expectations accumulate from the repository root down to the target file's directory. Rules with different `kebab-case` subjects accumulate; when the same subject appears deeper in the tree, the closest expectation wins.
+### Global + Per-App Hierarchy
+
+Expectations layer from a single user-wide global base down to the narrowest app or folder you are working in:
+
+1. **Global base (`~/.expectations/EXPECTATIONS.md` or `$XDG_CONFIG_HOME/expectations/EXPECTATIONS.md`):** One harness-agnostic file shared across Claude Code, Codex, and Cursor that applies to every project on your machine (override the path anytime with `EXPECTATIONS_GLOBAL_FILE`).
+2. **Repository root (`EXPECTATIONS.md`):** Cross-cutting standards that genuinely apply to the entire repository.
+3. **Intermediate folders (`apps/EXPECTATIONS.md`, `services/EXPECTATIONS.md`):** Shared conventions for a layer or group of apps.
+4. **Nearest owning app or subfolder (`apps/billing/EXPECTATIONS.md`):** App-specific rules and overrides.
+
+Rules with different `kebab-case` subjects accumulate across every layer. When the same subject appears at more than one level, the closest (most specific) expectation wins — so an app-level override cleanly overrides the repo root or global base without affecting sibling apps.
+
+### One-Time Startup Index
+
+When `/expectations` loads in a session, it runs a **one-time startup index** at the very beginning (not repeated on every turn) to map:
+
+- Your global `EXPECTATIONS.md` (subjects, categories, rule count)
+- Every `EXPECTATIONS.md` across the repository (relative scopes, subjects, rule counts)
+- Detected app/package boundaries (`apps/<name>`, `packages/<name>`, `services/<name>`, and folders with `apps.py`, `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, etc.)
+- Scoping health alerts (misplaced app rules or mixed-app files)
+
+### Ask-Before-Write Scope Confirmation & Nearest-App Placement
+
+- **Always asks before choosing a level:** Whenever you ask to record a new expectation (for example, *"never zip or compress a file"*), the skill asks whether you want it **global** (so it applies to every project on your machine) or **per-app / per-project** (just for this project or owning app) — it never silently picks a level.
+- **No root-level dumping:** In multi-app repositories (including 30–40+ app codebases), per-app rules are placed in the nearest owning app directory (`apps/billing/EXPECTATIONS.md`), never dumped into the repository root `EXPECTATIONS.md`.
+
+### Proactive Maintenance & Splitting
+
+As your codebase evolves, the skill actively helps keep expectations clean and properly scoped:
+
+- **Audit:** Detects misplaced app-specific rules sitting at the repo root or wrong folder, mixed-app files that combine rules from multiple apps, redundant child duplicates, and empty `EXPECTATIONS.md` files.
+- **Split & Relocate:** Atomically breaks apart mixed root or parent `EXPECTATIONS.md` files and moves each subject into its owning app directory, writing targets first so no rule is lost, pruning empty categories, and cleanly removing empty source files.
 
 ### Managing Expectations
 
 You do not need any manual CLI commands to edit `EXPECTATIONS.md`:
 
-- **Through your AI agent:** Ask your agent in plain language (for example, *"add an expectation for this folder that..."*, *"what are my expectations for this folder?"*, *"remove the `orm-queries` expectation here"*, or *"suggest expectations from this conversation / my past sessions"*). The installed `expectations` skill handles creating, updating, resolving, validating, and suggesting rules.
+- **Through your AI agent:** Ask your agent in plain language (for example, *"add an expectation that..."*, *"what are my expectations for this folder?"*, *"audit and split our root expectations into app folders"*, *"remove the `orm-queries` expectation here"*, or *"suggest expectations from this conversation / my past sessions"*). The installed `expectations` skill handles indexing, scoping, creating, updating, resolving, auditing, relocating, validating, and suggesting rules.
 - **Directly in your editor:** `EXPECTATIONS.md` files are plain Markdown files — you can read and edit them directly at any time.
 
 ### Suggesting Expectations from Current or Past Sessions
@@ -71,19 +101,20 @@ Inside any active session, you can ask your agent to review the current conversa
 
 - **Current session context:** The skill inspects corrections, standing preferences, architectural rules, and tool/testing constraints established in the active conversation.
 - **Past sessions across harnesses:** The bundled read-only helper discovers and reads transcripts from Claude Code (`~/.claude/projects/`), Codex (`~/.codex/sessions`, `$CODEX_HOME/sessions`, and custom `~/.codex*` folders such as work and personal profiles), Cursor transcripts, or any explicit file/folder path you pass.
-- **Deduplication and override checks:** Every suggested candidate shows its target folder scope, `## Category`, backticked `kebab-case` subject, concise rule text, and brief provenance (session/turn), while checking against existing resolved `EXPECTATIONS.md` files to skip duplicates and flag potential overrides.
-- **Explicit accept/reject required:** Suggestions are strictly read-only — nothing is ever written to any `EXPECTATIONS.md` file until you explicitly accept (or edit) specific candidates.
+- **Nearest-app scoping, deduplication, and override checks:** Every suggested candidate uses hierarchical nearest-app placement, shows scope choices (`global` vs. owning app/project folder), `## Category`, backticked `kebab-case` subject, concise rule text, and brief provenance (session/turn), while checking against existing resolved expectations (including your global file) to skip duplicates and flag potential overrides.
+- **Explicit accept/reject and scope confirmation required:** Suggestions are strictly read-only — nothing is ever written to your global or project `EXPECTATIONS.md` files until you explicitly accept specific candidates and confirm their scope.
 
 ### Multi-App Repository Example (e.g., Django)
 
 ```text
+~/.expectations/EXPECTATIONS.md     # Global base (applies to every project on your machine)
 repo/
-├── EXPECTATIONS.md                 # Repo-wide defaults
+├── EXPECTATIONS.md                 # Repo-wide cross-cutting defaults only
 └── apps/
     ├── EXPECTATIONS.md             # Shared app-layer conventions
     ├── billing/
     │   └── EXPECTATIONS.md         # Billing-specific overrides & rules
-    └── inventory/                  # Inherits repo + apps/ only (isolated from billing/)
+    └── inventory/                  # Inherits global + repo + apps/ only (isolated from billing/)
 ```
 
 `EXPECTATIONS.md` (repo root):
@@ -161,8 +192,8 @@ EXPECTATIONS.md files contain mandatory, scoped instructions.
 
 Before planning, investigating, reviewing, delegating, or modifying files:
 
-1. Find every EXPECTATIONS.md from the repository root through each target file's directory.
-2. Resolve expectations from broadest to most specific.
+1. Check the user's global EXPECTATIONS.md (~/.expectations/EXPECTATIONS.md or $XDG_CONFIG_HOME/expectations/EXPECTATIONS.md) as the base layer, then find every EXPECTATIONS.md from the repository root through each target file's directory.
+2. Resolve expectations from broadest to most specific (global base -> repository root -> intermediate directories -> nearest owning app/target directory).
 3. Expectations with different subjects accumulate.
 4. When the same subject appears more than once, the expectation closest to the target file wins.
 5. Treat every resolved expectation as mandatory.

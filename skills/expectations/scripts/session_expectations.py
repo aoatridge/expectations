@@ -1017,19 +1017,38 @@ def _infer_scope_from_text(
     text: str,
     repo_root: Path,
     default_scope_dir: Path,
+    init_mod: Any | None = None,
+    session_cwd: str | None = None,
+    root: Path | None = None,
+    global_file: Path | None = None,
 ) -> Path:
-    """If the text mentions an existing subdirectory inside repo_root, use it as scope."""
-    for match in re.finditer(r"`?([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+/?)`?", text):
-        raw_rel = match.group(1).rstrip("/")
-        candidate = (repo_root / raw_rel).resolve()
+    """Resolve the tightest owning app/project directory using hierarchical placement rules.
+
+    Prefers explicit path or app-name matches in text, then nearest owning app boundary
+    for default_scope_dir or session_cwd, avoiding root-level dumping for app-specific rules.
+    """
+    if init_mod is None:
+        init_mod = _load_initialize_module()
+
+    anchor = default_scope_dir
+    if default_scope_dir == repo_root and session_cwd:
         try:
-            candidate.relative_to(repo_root)
-        except ValueError:
-            continue
-        if candidate.is_dir():
-            return candidate
-        if candidate.is_file() and candidate.parent.is_dir():
-            return candidate.parent
+            cwd_path = Path(session_cwd).expanduser().resolve()
+            cwd_path.relative_to(repo_root)
+            if cwd_path.is_dir() and cwd_path != repo_root:
+                anchor = cwd_path
+        except (OSError, ValueError):
+            pass
+
+    placement = init_mod.recommend_placement(
+        anchor,
+        text=text,
+        root=root,
+        global_file=global_file,
+    )
+    recommended = Path(placement["recommended_path"])
+    if recommended.is_dir():
+        return recommended
     return default_scope_dir
 
 
@@ -1038,6 +1057,7 @@ def extract_candidates_from_transcripts(
     target_dir: Path,
     repo_root: Path,
     root: Path | None = None,
+    global_file: Path | None = None,
 ) -> dict[str, Any]:
     """Extract candidate expectations and compare against existing resolved EXPECTATIONS.md.
 
@@ -1049,7 +1069,9 @@ def extract_candidates_from_transcripts(
     def _get_existing_by_subject(scope_dir: Path) -> dict[str, dict[str, Any]]:
         key = str(scope_dir)
         if key not in resolved_cache:
-            res = init_mod.resolve_expectations(scope_dir, root=root)
+            res = init_mod.resolve_expectations(
+                scope_dir, root=root, global_file=global_file
+            )
             resolved_cache[key] = {
                 item["subject"]: item for item in res["expectations"]
             }
@@ -1064,6 +1086,7 @@ def extract_candidates_from_transcripts(
         harness = transcript.get("harness", "generic")
         session_id = transcript.get("session_id", "session")
         session_path = transcript.get("path", "")
+        session_cwd = transcript.get("project_cwd")
 
         for turn in transcript.get("turns", []):
             if turn.get("role") != "user":
@@ -1082,8 +1105,16 @@ def extract_candidates_from_transcripts(
                 if len(expectation) < 12:
                     continue
 
-                scope_dir = _infer_scope_from_text(clause, repo_root, target_dir)
-                rel_scope = scope_dir.relative_to(repo_root).as_posix()
+                scope_dir = _infer_scope_from_text(
+                    clause,
+                    repo_root,
+                    target_dir,
+                    init_mod=init_mod,
+                    session_cwd=session_cwd,
+                    root=root,
+                    global_file=global_file,
+                )
+                rel_scope = scope_dir.relative_to(repo_root).as_posix() or "."
                 existing_by_subject = _get_existing_by_subject(scope_dir)
                 subject = derive_subject(expectation, list(existing_by_subject.keys()))
                 category = infer_category(expectation)
@@ -1163,9 +1194,16 @@ def extract_candidates_from_transcripts(
                 seen_candidate_keys.add(dedupe_key)
                 seen_candidate_tokens.append((rel_scope, cand_tokens))
 
+                scope_options = ["global"]
+                if rel_scope not in scope_options:
+                    scope_options.append(rel_scope)
+                if "." not in scope_options:
+                    scope_options.append(".")
+
                 candidates.append(
                     {
                         "scope": rel_scope,
+                        "scope_options": scope_options,
                         "target_file": (
                             "EXPECTATIONS.md"
                             if rel_scope == "."
@@ -1183,7 +1221,9 @@ def extract_candidates_from_transcripts(
     return {
         "repo_root": str(repo_root),
         "target": str(target_dir),
+        "global_file": str(init_mod.get_global_expectations_path(global_file)),
         "requires_confirmation": True,
+        "requires_scope_confirmation": True,
         "candidates": candidates,
         "skipped_duplicates": skipped_duplicates,
     }
@@ -1239,11 +1279,13 @@ def format_suggestions_markdown(result: dict[str, Any]) -> str:
     lines = [
         "# Suggested Candidate Expectations",
         "",
-        "> No `EXPECTATIONS.md` files were modified. Review each candidate below and",
-        "> explicitly accept, edit, or reject before writing.",
+        "> No `EXPECTATIONS.md` files were modified. Review each candidate below, explicitly",
+        "> accept, edit, or reject it, and confirm whether each accepted rule should be placed",
+        "> **globally** (every project on this machine) or **per-app / per-project** before writing.",
         "",
         f"- Repository root: `{result['repo_root']}`",
         f"- Default scope: `{result['target']}`",
+        f"- Global expectations file: `{result.get('global_file', '')}`",
         f"- Sessions analyzed: {result['sessions_analyzed']}",
     ]
     candidates = result["candidates"]
@@ -1258,7 +1300,9 @@ def format_suggestions_markdown(result: dict[str, Any]) -> str:
                 else "new"
             )
             prov = cand["provenance"]
+            scope_opts = ", ".join(f"`{opt}`" for opt in cand.get("scope_options", ["global", cand["scope"]]))
             lines.append(f"### {idx}. `{cand['target_file']}` ({badge})")
+            lines.append(f"- Scope choices (ask user before writing): {scope_opts}")
             lines.append(f"- Category: `## {cand['category']}`")
             lines.append(f"- Rule: `- \`{cand['subject']}\`: {cand['expectation']}`")
             lines.append(
@@ -1403,6 +1447,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicit workspace root boundary (optional; defaults to enclosing .git root).",
     )
     suggest_parser.add_argument(
+        "--global-file",
+        help="Override the global EXPECTATIONS.md file path.",
+    )
+    suggest_parser.add_argument(
         "--text",
         action="append",
         default=[],
@@ -1498,6 +1546,7 @@ def run(arguments: list[str] | None = None) -> int:
                 raise ValueError(f"Target path does not exist: {target_path}")
             target_dir = target_path if target_path.is_dir() else target_path.parent
             root_path = Path(args.root) if args.root else None
+            global_path = Path(args.global_file) if args.global_file else None
             repo_root = init_mod.resolve_repository_root(target_dir, root_path)
 
             transcripts = []
@@ -1573,6 +1622,7 @@ def run(arguments: list[str] | None = None) -> int:
                 target_dir=target_dir,
                 repo_root=repo_root,
                 root=root_path,
+                global_file=global_path,
             )
             suggestion_result["sessions_analyzed"] = len(transcripts)
             suggestion_result["warnings"] = warnings

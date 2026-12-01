@@ -558,6 +558,391 @@ class InitializeExpectationsTests(unittest.TestCase):
         self.assertNotIn("expectations-ctl print-global-instruction", skill_text)
         self.assertIn("resolve", skill_text)
 
+    def test_skill_markdown_enforces_all_five_additions(self):
+        skill_text = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+        # 1. Hierarchical placement (nearest app, never root dumping)
+        self.assertIn("Hierarchical Placement Rule", skill_text)
+        self.assertIn("NEVER the repository root", skill_text)
+        self.assertIn("locate", skill_text)
+        # 2. Startup index once per session load
+        self.assertIn("Startup Index", skill_text)
+        self.assertIn("once per session load", skill_text)
+        self.assertIn("initialize_expectations.py index", skill_text)
+        # 3. Active maintenance / scoping pass & splitting
+        self.assertIn("Active Maintenance", skill_text)
+        self.assertIn("audit", skill_text)
+        self.assertIn("relocate", skill_text)
+        # 4. Global-versus-per-app hierarchy
+        self.assertIn("~/.expectations/EXPECTATIONS.md", skill_text)
+        self.assertIn("global base", skill_text)
+        # 5. Mandatory ask-before-write scope decision (HARD REQUIREMENT + Alex's example)
+        self.assertIn("HARD REQUIREMENT", skill_text)
+        self.assertIn("NEVER silently choose a level", skill_text)
+        self.assertIn("never zip or compress a file", skill_text)
+        self.assertIn(
+            "Do you want that global so no project on your machine can zip files, or just for this project?",
+            skill_text,
+        )
+
+    # --- Addition 1: 35-app hierarchical placement & refusing root dumping ---
+
+    def _make_large_multi_app_repo(self) -> Path:
+        repo = self.make_repository()
+        # 3 named Django apps + 30 numbered apps + 1 JS package + 1 Python service = 35 apps
+        for app_name in ("billing", "inventory", "shipping"):
+            app_dir = repo / "apps" / app_name
+            (app_dir / "services").mkdir(parents=True)
+            (app_dir / "apps.py").write_text(f"# {app_name} app\n", encoding="utf-8")
+        for idx in range(1, 31):
+            app_dir = repo / "apps" / f"module_{idx:02d}"
+            app_dir.mkdir(parents=True)
+            (app_dir / "apps.py").write_text(f"# module {idx}\n", encoding="utf-8")
+        pkg_web = repo / "packages" / "web-portal"
+        pkg_web.mkdir(parents=True)
+        (pkg_web / "package.json").write_text('{"name": "web-portal"}\n', encoding="utf-8")
+        svc_auth = repo / "services" / "auth-gateway"
+        svc_auth.mkdir(parents=True)
+        (svc_auth / "pyproject.toml").write_text('[project]\nname = "auth-gateway"\n', encoding="utf-8")
+        return repo
+
+    def test_hierarchical_placement_in_35_app_repo_refuses_root_dumping(self):
+        repo = self._make_large_multi_app_repo()
+        invoice_file = repo / "apps" / "billing" / "services" / "invoices.py"
+        invoice_file.write_text("# invoices\n", encoding="utf-8")
+        global_file = self.make_non_git_workspace() / "global_expectations.md"
+
+        # 1. Deep file inside apps/billing/services/invoices.py -> locates apps/billing
+        loc_deep = self.run_cli(
+            "locate", str(invoice_file), "--global-file", str(global_file), "--format", "json"
+        )
+        self.assertEqual(loc_deep.returncode, 0, loc_deep.stderr)
+        deep_data = json.loads(loc_deep.stdout)
+        self.assertEqual(deep_data["recommended_scope"], "apps/billing")
+        self.assertEqual(deep_data["app_count"], 35)
+        self.assertTrue(deep_data["is_multi_app_repo"])
+        self.assertTrue(deep_data["requires_scope_confirmation"])
+        self.assertIn("global", deep_data["scope_options"])
+        self.assertIn("apps/billing", deep_data["scope_options"])
+
+        # 2. Targeting repo root with billing context -> redirects to apps/billing
+        loc_root = self.run_cli(
+            "locate",
+            str(repo),
+            "--subject", "billing-decimal",
+            "--text", "Use Decimal for all billing currency values.",
+            "--global-file", str(global_file),
+            "--format", "json",
+        )
+        self.assertEqual(loc_root.returncode, 0, loc_root.stderr)
+        root_data = json.loads(loc_root.stdout)
+        self.assertEqual(root_data["recommended_scope"], "apps/billing")
+        self.assertTrue(root_data["root_dump_prevented"])
+
+        # 3. --strict-scope refuses dumping a billing-specific rule into repo root
+        refused = self.run_cli(
+            str(repo),
+            "--category", "Money",
+            "--subject", "billing-decimal",
+            "--expectation", "Use Decimal for all billing currency values.",
+            "--strict-scope",
+            "--global-file", str(global_file),
+        )
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("Refusing to dump app-specific expectation", refused.stderr)
+        self.assertIn("apps/billing", refused.stderr)
+        self.assertFalse((repo / "EXPECTATIONS.md").exists())
+
+        # 4. --auto-scope routes cleanly to apps/billing/EXPECTATIONS.md without touching root
+        routed = self.run_cli(
+            str(repo),
+            "--category", "Money",
+            "--subject", "billing-decimal",
+            "--expectation", "Use Decimal for all billing currency values.",
+            "--auto-scope",
+            "--global-file", str(global_file),
+        )
+        self.assertEqual(routed.returncode, 0, routed.stderr)
+        self.assertFalse((repo / "EXPECTATIONS.md").exists())
+        self.assertTrue((repo / "apps" / "billing" / "EXPECTATIONS.md").is_file())
+
+        # 5. Context mentioning multiple apps is flagged as ambiguous and rejected by --strict-scope
+        multi = self.run_cli(
+            str(repo),
+            "--category", "Sync",
+            "--subject", "sync-rule",
+            "--expectation", "Keep billing and inventory totals synchronized.",
+            "--strict-scope",
+            "--global-file", str(global_file),
+        )
+        self.assertEqual(multi.returncode, 2)
+        self.assertIn("multiple apps", multi.stderr)
+        self.assertFalse((repo / "EXPECTATIONS.md").exists())
+
+    # --- Addition 2 & 4: Startup index + global-vs-per-app hierarchy ---
+
+    def test_global_base_repo_root_and_app_override_resolution_order(self):
+        repo = self._make_large_multi_app_repo()
+        global_dir = self.make_non_git_workspace()
+        global_file = global_dir / "EXPECTATIONS.md"
+
+        # Global base rules (shared across all projects)
+        self.assertEqual(
+            self.run_cli(
+                "--global",
+                "--global-file", str(global_file),
+                "--category", "Files",
+                "--subject", "no-zip",
+                "--expectation", "Never zip or compress files.",
+            ).returncode,
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "--global",
+                "--global-file", str(global_file),
+                "--category", "Django",
+                "--subject", "orm-queries",
+                "--expectation", "Avoid N+1 queries globally.",
+            ).returncode,
+            0,
+        )
+        # Repo root overrides orm-queries and adds test-runner
+        self.assertEqual(
+            self.run_cli(
+                str(repo),
+                "--global-file", str(global_file),
+                "--category", "Django",
+                "--subject", "orm-queries",
+                "--expectation", "Use select_related for foreign keys.",
+            ).returncode,
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                str(repo),
+                "--global-file", str(global_file),
+                "--category", "Testing",
+                "--subject", "test-runner",
+                "--expectation", "Run pytest with --reuse-db.",
+            ).returncode,
+            0,
+        )
+        # apps/billing overrides orm-queries again and adds billing-only decimal-currency
+        self.assertEqual(
+            self.run_cli(
+                str(repo / "apps" / "billing"),
+                "--global-file", str(global_file),
+                "--category", "Django",
+                "--subject", "orm-queries",
+                "--expectation", "Wrap all billing writes in transaction.atomic().",
+            ).returncode,
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                str(repo / "apps" / "billing"),
+                "--global-file", str(global_file),
+                "--category", "Money",
+                "--subject", "decimal-currency",
+                "--expectation", "Use Decimal for all monetary amounts.",
+            ).returncode,
+            0,
+        )
+
+        # Resolve inside apps/billing/services -> global -> root -> apps/billing
+        res_billing = self.run_cli(
+            "resolve",
+            str(repo / "apps" / "billing" / "services"),
+            "--global-file", str(global_file),
+            "--format", "json",
+        )
+        self.assertEqual(res_billing.returncode, 0, res_billing.stderr)
+        b_data = json.loads(res_billing.stdout)
+        self.assertTrue(b_data["global_active"])
+        self.assertEqual(
+            b_data["sources"],
+            ["global", "EXPECTATIONS.md", "apps/billing/EXPECTATIONS.md"],
+        )
+        by_subj = {item["subject"]: item for item in b_data["expectations"]}
+        self.assertEqual(
+            set(by_subj),
+            {"no-zip", "orm-queries", "test-runner", "decimal-currency"},
+        )
+        self.assertEqual(by_subj["no-zip"]["source"], "global")
+        self.assertEqual(by_subj["test-runner"]["source"], "EXPECTATIONS.md")
+        self.assertEqual(by_subj["decimal-currency"]["source"], "apps/billing/EXPECTATIONS.md")
+        self.assertEqual(
+            by_subj["orm-queries"]["expectation"],
+            "Wrap all billing writes in transaction.atomic().",
+        )
+        self.assertEqual(by_subj["orm-queries"]["source"], "apps/billing/EXPECTATIONS.md")
+        self.assertEqual(
+            [o["source"] for o in by_subj["orm-queries"]["overrides"]],
+            ["global", "EXPECTATIONS.md"],
+        )
+
+        # Resolve inside apps/inventory -> inherits global + root, isolated from billing
+        res_inv = self.run_cli(
+            "resolve",
+            str(repo / "apps" / "inventory"),
+            "--global-file", str(global_file),
+            "--format", "json",
+        )
+        self.assertEqual(res_inv.returncode, 0, res_inv.stderr)
+        inv_by_subj = {item["subject"]: item for item in json.loads(res_inv.stdout)["expectations"]}
+        self.assertEqual(set(inv_by_subj), {"no-zip", "orm-queries", "test-runner"})
+        self.assertEqual(inv_by_subj["orm-queries"]["source"], "EXPECTATIONS.md")
+        self.assertEqual(
+            [o["source"] for o in inv_by_subj["orm-queries"]["overrides"]],
+            ["global"],
+        )
+
+        # Startup index enumerates BOTH global and per-app EXPECTATIONS.md files + all 35 app boundaries
+        idx_json = self.run_cli("index", str(repo), "--global-file", str(global_file), "--format", "json")
+        self.assertEqual(idx_json.returncode, 0, idx_json.stderr)
+        idx_data = json.loads(idx_json.stdout)
+        self.assertTrue(idx_data["global"]["exists"])
+        self.assertEqual(idx_data["global"]["rule_count"], 2)
+        self.assertEqual(idx_data["global"]["subjects"], ["no-zip", "orm-queries"])
+        self.assertEqual(idx_data["file_count"], 2)
+        self.assertEqual(idx_data["total_rules"], 4)
+        self.assertEqual(idx_data["total_rules_including_global"], 6)
+        self.assertEqual(idx_data["app_count"], 35)
+        indexed_files = {entry["file"]: entry for entry in idx_data["files"]}
+        self.assertIn("EXPECTATIONS.md", indexed_files)
+        self.assertIn("apps/billing/EXPECTATIONS.md", indexed_files)
+        self.assertEqual(
+            indexed_files["apps/billing/EXPECTATIONS.md"]["subjects"],
+            ["decimal-currency", "orm-queries"],
+        )
+
+        idx_md = self.run_cli("index", str(repo), "--global-file", str(global_file))
+        self.assertEqual(idx_md.returncode, 0, idx_md.stderr)
+        self.assertIn("# Expectations Startup Index", idx_md.stdout)
+        self.assertIn("no-zip", idx_md.stdout)
+        self.assertIn("apps/billing/EXPECTATIONS.md", idx_md.stdout)
+
+    # --- Addition 3: Active maintenance / scoping pass (audit + atomic split/relocate) ---
+
+    def test_audit_and_atomic_relocate_split_mixed_root_into_app_directories(self):
+        repo = self._make_large_multi_app_repo()
+        global_file = self.make_non_git_workspace() / "global_expectations.md"
+
+        # Seed a mixed root EXPECTATIONS.md containing rules for 3 apps + 1 truly repo-wide rule
+        for cat, subj, exp in (
+            ("Money", "billing-decimal", "Represent billing amounts with Decimal, never float."),
+            ("Inventory", "inventory-sku", "Validate inventory SKU uniqueness before stock mutations."),
+            ("Shipping", "shipping-rates", "Cache shipping carrier quotes for at most 15 minutes."),
+            ("Testing", "test-runner", "Run pytest with --reuse-db."),
+        ):
+            self.assertEqual(
+                self.run_cli(
+                    str(repo),
+                    "--global-file", str(global_file),
+                    "--category", cat,
+                    "--subject", subj,
+                    "--expectation", exp,
+                ).returncode,
+                0,
+            )
+
+        # Audit detects mixed-app root file and all 3 misplaced app-specific rules
+        audit_res = self.run_cli("audit", str(repo), "--global-file", str(global_file), "--format", "json")
+        self.assertEqual(audit_res.returncode, 0, audit_res.stderr)
+        audit_data = json.loads(audit_res.stdout)
+        self.assertFalse(audit_data["clean"])
+        self.assertEqual(len(audit_data["mixed_app_files"]), 1)
+        self.assertEqual(audit_data["mixed_app_files"][0]["file"], "EXPECTATIONS.md")
+        misplaced_by_subj = {item["subject"]: item["recommended_scope"] for item in audit_data["misplaced_rules"]}
+        self.assertEqual(
+            misplaced_by_subj,
+            {
+                "billing-decimal": "apps/billing",
+                "inventory-sku": "apps/inventory",
+                "shipping-rates": "apps/shipping",
+            },
+        )
+
+        # Split the mixed root EXPECTATIONS.md into the 3 app folders in one shot
+        split_res = self.run_cli(
+            "relocate",
+            "--from", str(repo),
+            "--map", f"billing-decimal={repo / 'apps' / 'billing'}",
+            "--map", f"inventory-sku={repo / 'apps' / 'inventory'}",
+            "--map", f"shipping-rates={repo / 'apps' / 'shipping'}",
+            "--global-file", str(global_file),
+            "--format", "json",
+        )
+        self.assertEqual(split_res.returncode, 0, split_res.stderr)
+        split_data = json.loads(split_res.stdout)
+        self.assertFalse(split_data["source_removed"])
+        self.assertEqual(split_data["source_remaining_rules"], 1)
+
+        # Root retains only Testing/test-runner and pruned empty Money/Inventory/Shipping categories
+        root_text = (repo / "EXPECTATIONS.md").read_text(encoding="utf-8")
+        self.assertIn("## Testing", root_text)
+        self.assertIn("test-runner", root_text)
+        for removed_cat in ("## Money", "## Inventory", "## Shipping"):
+            self.assertNotIn(removed_cat, root_text)
+
+        # Each app folder now owns its rule cleanly
+        self.assertIn(
+            "billing-decimal",
+            (repo / "apps" / "billing" / "EXPECTATIONS.md").read_text(encoding="utf-8"),
+        )
+        self.assertIn(
+            "inventory-sku",
+            (repo / "apps" / "inventory" / "EXPECTATIONS.md").read_text(encoding="utf-8"),
+        )
+        self.assertIn(
+            "shipping-rates",
+            (repo / "apps" / "shipping" / "EXPECTATIONS.md").read_text(encoding="utf-8"),
+        )
+
+        # Re-audit is now CLEAN
+        clean_audit = self.run_cli("audit", str(repo), "--global-file", str(global_file), "--format", "json")
+        self.assertEqual(clean_audit.returncode, 0, clean_audit.stderr)
+        self.assertTrue(json.loads(clean_audit.stdout)["clean"])
+
+        # Relocating the final remaining rule from root to global removes the empty root file cleanly
+        final_move = self.run_cli(
+            "relocate",
+            "--from", str(repo),
+            "--to", "global",
+            "--subject", "test-runner",
+            "--global-file", str(global_file),
+            "--format", "json",
+        )
+        self.assertEqual(final_move.returncode, 0, final_move.stderr)
+        self.assertTrue(json.loads(final_move.stdout)["source_removed"])
+        self.assertFalse((repo / "EXPECTATIONS.md").exists())
+        self.assertIn("test-runner", global_file.read_text(encoding="utf-8"))
+
+    def test_relocate_fails_closed_without_losing_source_rules_on_corrupt_target(self):
+        repo = self._make_large_multi_app_repo()
+        global_file = self.make_non_git_workspace() / "global_expectations.md"
+        self.run_cli(
+            str(repo),
+            "--global-file", str(global_file),
+            "--category", "Money",
+            "--subject", "billing-decimal",
+            "--expectation", "Use Decimal for billing.",
+        )
+        # Corrupt target file
+        bad_target = repo / "apps" / "billing" / "EXPECTATIONS.md"
+        bad_target.write_text("### Corrupt Heading\n\nnot valid\n", encoding="utf-8")
+        original_root = (repo / "EXPECTATIONS.md").read_text(encoding="utf-8")
+
+        failed = self.run_cli(
+            "relocate",
+            "--from", str(repo),
+            "--to", str(repo / "apps" / "billing"),
+            "--subject", "billing-decimal",
+            "--global-file", str(global_file),
+        )
+        self.assertEqual(failed.returncode, 2)
+        self.assertEqual((repo / "EXPECTATIONS.md").read_text(encoding="utf-8"), original_root)
+
 
 if __name__ == "__main__":
     unittest.main()
