@@ -30,6 +30,11 @@ REMOTE_PAYLOAD_FILES = (
     "skills/expectations/SKILL.md",
     "skills/expectations/agents/openai.yaml",
     "skills/expectations/scripts/initialize_expectations.py",
+    "skills/expectations/scripts/session_expectations.py",
+)
+SKILL_EXECUTABLE_SCRIPTS = (
+    "scripts/initialize_expectations.py",
+    "scripts/session_expectations.py",
 )
 
 KNOWN_HARNESSES: tuple[tuple[str, str, str, str], ...] = (
@@ -181,10 +186,10 @@ def validate_source_root(source_root: Path) -> tuple[str, Path, Path]:
     ctl_file = source_root / "bin" / "expectations-ctl"
     skill_dir = source_root / "skills" / SKILL_NAME
     skill_md = skill_dir / "SKILL.md"
-    skill_script = skill_dir / "scripts" / "initialize_expectations.py"
+    skill_scripts = [skill_dir / rel for rel in SKILL_EXECUTABLE_SCRIPTS]
 
     missing = [
-        p for p in (version_file, ctl_file, skill_dir, skill_md, skill_script)
+        p for p in (version_file, ctl_file, skill_dir, skill_md, *skill_scripts)
         if not p.exists()
     ]
     if missing:
@@ -620,9 +625,10 @@ def cmd_install(args: argparse.Namespace) -> int:
         if store_skills.exists() or store_skills.is_symlink():
             remove_path(store_skills)
         copy_skill_tree(src_skill_dir, store_skills)
-        store_script = store_skills / "scripts" / "initialize_expectations.py"
-        if store_script.exists():
-            ensure_executable(store_script)
+        for rel_script in SKILL_EXECUTABLE_SCRIPTS:
+            store_script = store_skills / rel_script
+            if store_script.exists():
+                ensure_executable(store_script)
 
     # Install CLI shim
     mkdir_tracking(cli_shim.parent, created_dirs)
@@ -673,10 +679,11 @@ def cmd_install(args: argparse.Namespace) -> int:
             )
         else:
             file_hashes = copy_skill_tree(skill_target, target_path)
-            target_script = target_path / "scripts" / "initialize_expectations.py"
-            if target_script.exists():
-                ensure_executable(target_script)
-                file_hashes["scripts/initialize_expectations.py"] = sha256_file(target_script)
+            for rel_script in SKILL_EXECUTABLE_SCRIPTS:
+                target_script = target_path / rel_script
+                if target_script.exists():
+                    ensure_executable(target_script)
+                    file_hashes[rel_script] = sha256_file(target_script)
             target_records.append(
                 {
                     "harness": harness,
@@ -869,6 +876,7 @@ def self_validate_payload(source_root: Path) -> tuple[str, Path, Path]:
     """Validate structure and basic execution of a staged source payload before install/swap."""
     version, ctl_file, skill_dir = validate_source_root(source_root)
     script = skill_dir / "scripts" / "initialize_expectations.py"
+    session_script = skill_dir / "scripts" / "session_expectations.py"
 
     script_check = subprocess.run(
         [sys.executable, str(script), "--print-global-instruction"],
@@ -879,6 +887,17 @@ def self_validate_payload(source_root: Path) -> tuple[str, Path, Path]:
     if script_check.returncode != 0 or "EXPECTATIONS.md files contain mandatory" not in script_check.stdout:
         raise ControllerError(
             f"Staged skill script failed self-validation: {script_check.stderr.strip() or 'unexpected output'}"
+        )
+
+    session_check = subprocess.run(
+        [sys.executable, str(session_script), "--help"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if session_check.returncode != 0:
+        raise ControllerError(
+            f"Staged session helper failed self-validation: {session_check.stderr.strip() or 'non-zero exit'}"
         )
 
     ctl_check = subprocess.run(
@@ -964,9 +983,8 @@ def stage_update_source(
             except (urllib.error.URLError, OSError) as error:
                 raise ControllerError(f"Failed to fetch {url}: {error}") from error
         ensure_executable(staged_remote / "bin" / "expectations-ctl")
-        ensure_executable(
-            staged_remote / "skills" / SKILL_NAME / "scripts" / "initialize_expectations.py"
-        )
+        for rel_script in SKILL_EXECUTABLE_SCRIPTS:
+            ensure_executable(staged_remote / "skills" / SKILL_NAME / rel_script)
         remote_meta: dict[str, str | None] = {
             "git_commit": None,
             "git_ref": source_meta.get("git_ref"),
@@ -995,9 +1013,10 @@ def populate_store_directory(
     shutil.copy2(src_ctl, store_bin / "expectations-ctl")
     ensure_executable(store_bin / "expectations-ctl")
     copy_skill_tree(src_skill_dir, store_skills)
-    store_script = store_skills / "scripts" / "initialize_expectations.py"
-    if store_script.exists():
-        ensure_executable(store_script)
+    for rel_script in SKILL_EXECUTABLE_SCRIPTS:
+        store_script = store_skills / rel_script
+        if store_script.exists():
+            ensure_executable(store_script)
 
 
 def atomic_swap_directory(new_dir: Path, live_dir: Path) -> None:
@@ -1185,10 +1204,11 @@ def cmd_update(args: argparse.Namespace) -> int:
                 if target_path.exists() or target_path.is_symlink():
                     remove_path(target_path)
                 file_hashes = copy_skill_tree(new_store_skill, target_path)
-                target_script = target_path / "scripts" / "initialize_expectations.py"
-                if target_script.exists():
-                    ensure_executable(target_script)
-                    file_hashes["scripts/initialize_expectations.py"] = sha256_file(target_script)
+                for rel_script in SKILL_EXECUTABLE_SCRIPTS:
+                    target_script = target_path / rel_script
+                    if target_script.exists():
+                        ensure_executable(target_script)
+                        file_hashes[rel_script] = sha256_file(target_script)
                 rec["target"] = None
                 rec["files"] = file_hashes
             updated_targets.append(rec)

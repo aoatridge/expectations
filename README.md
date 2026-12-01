@@ -62,8 +62,17 @@ Expectations accumulate from the repository root down to the target file's direc
 
 You do not need any manual CLI commands to edit `EXPECTATIONS.md`:
 
-- **Through your AI agent:** Ask your agent in plain language (for example, *"add an expectation for this folder that..."*, *"what are my expectations for this folder?"*, or *"remove the `orm-queries` expectation here"*). The installed `expectations` skill handles creating, updating, resolving, and validating rules.
+- **Through your AI agent:** Ask your agent in plain language (for example, *"add an expectation for this folder that..."*, *"what are my expectations for this folder?"*, *"remove the `orm-queries` expectation here"*, or *"suggest expectations from this conversation / my past sessions"*). The installed `expectations` skill handles creating, updating, resolving, validating, and suggesting rules.
 - **Directly in your editor:** `EXPECTATIONS.md` files are plain Markdown files — you can read and edit them directly at any time.
+
+### Suggesting Expectations from Current or Past Sessions
+
+Inside any active session, you can ask your agent to review the current conversation or past sessions and propose candidate rules (for example, *"mine this session for expectations"* or *"suggest expectations from my recent sessions for this repo"*):
+
+- **Current session context:** The skill inspects corrections, standing preferences, architectural rules, and tool/testing constraints established in the active conversation.
+- **Past sessions across harnesses:** The bundled read-only helper discovers and reads transcripts from Claude Code (`~/.claude/projects/`), Codex (`~/.codex/sessions`, `$CODEX_HOME/sessions`, and custom `~/.codex*` folders such as work and personal profiles), Cursor transcripts, or any explicit file/folder path you pass.
+- **Deduplication and override checks:** Every suggested candidate shows its target folder scope, `## Category`, backticked `kebab-case` subject, concise rule text, and brief provenance (session/turn), while checking against existing resolved `EXPECTATIONS.md` files to skip duplicates and flag potential overrides.
+- **Explicit accept/reject required:** Suggestions are strictly read-only — nothing is ever written to any `EXPECTATIONS.md` file until you explicitly accept (or edit) specific candidates.
 
 ### Multi-App Repository Example (e.g., Django)
 

@@ -438,6 +438,8 @@ class InstallerTests(unittest.TestCase):
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(manifest["mode"], "copy")
         self.assertIn("SKILL.md", manifest["targets"][0]["files"])
+        self.assertIn("scripts/initialize_expectations.py", manifest["targets"][0]["files"])
+        self.assertIn("scripts/session_expectations.py", manifest["targets"][0]["files"])
         self.assertIsNotNone(manifest["cli_shim"]["sha256"])
 
         skill_md = target / "SKILL.md"
@@ -915,6 +917,17 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue((claude_skill / "SKILL.md").is_file())
         self.assertTrue((claude_skill / "agents" / "openai.yaml").is_file())
         self.assertTrue((claude_skill / "scripts" / "initialize_expectations.py").is_file())
+        session_script = claude_skill / "scripts" / "session_expectations.py"
+        self.assertTrue(session_script.is_file())
+        self.assertTrue(os.access(session_script, os.X_OK))
+        session_help = subprocess.run(
+            [sys.executable, str(session_script), "--help"],
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(session_help.returncode, 0, session_help.stderr)
 
         status = subprocess.run(
             [str(shim), "status", "--json"],

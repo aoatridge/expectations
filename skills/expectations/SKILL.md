@@ -1,6 +1,6 @@
 ---
 name: expectations
-description: Use when the user says to add something to expectations, record an expectation, initialize folder expectations, change or remove a scoped expectation, resolve or list expectations, validate expectation syntax or precedence, or request the expectations system prompt.
+description: Use when the user says to add something to expectations, record an expectation, initialize folder expectations, change or remove a scoped expectation, resolve or list expectations, validate expectation syntax or precedence, suggest or extract expectations from the current conversation or past sessions, or request the expectations system prompt.
 ---
 
 # Expectations
@@ -68,6 +68,34 @@ python3 <skill-directory>/scripts/initialize_expectations.py list [repo-root]
 
 6. If any command fails, report the error and stop. Do not rewrite malformed files, infer duplicate precedence, or bypass validation.
 7. The script sorts categories and rules, consolidating moved subjects into their new category. Report the created or updated file, its governed subtree, and the changed subject. Do not print the global instruction during ordinary updates.
+
+## Suggest Expectations from Current or Past Sessions
+
+When the user asks to mine, extract, or suggest expectations from the current conversation or from past sessions:
+
+1. **Analyze the current session context** directly for corrections, standing preferences, architectural rules, tool/testing constraints, and recurring guidance established in the active conversation.
+2. **Discover and read past sessions** when requested (or when looking for recurring guidance across sessions) using the read-only session helper. It supports Claude Code (`~/.claude/projects/<encoded>/*.jsonl`), Codex (`~/.codex/sessions`, `$CODEX_HOME/sessions`, and custom `~/.codex*` folders such as work and personal profiles), Cursor transcripts, and explicit user-supplied files or directories:
+
+```bash
+# Discover recent sessions for the current project across supported harnesses
+python3 <skill-directory>/scripts/session_expectations.py discover --project <repo-root>
+
+# Read normalized turns from discovered or explicit session files
+python3 <skill-directory>/scripts/session_expectations.py read --project <repo-root> --limit 5
+python3 <skill-directory>/scripts/session_expectations.py read --path <session-file-or-dir>
+
+# Extract candidate expectations and compare against existing resolved EXPECTATIONS.md (read-only)
+python3 <skill-directory>/scripts/session_expectations.py suggest --target <target-directory>
+python3 <skill-directory>/scripts/session_expectations.py suggest --target <target-directory> --path <session-file-or-dir> --format json
+```
+
+3. **Compare against existing resolved rules** (`initialize_expectations.py resolve`) to avoid duplicating already-active expectations and to clearly flag any candidate that would override an inherited or existing rule.
+4. **Present suggested candidates clearly** before writing anything. For each candidate, show:
+   - Suggested target folder scope (for example, `EXPECTATIONS.md` or `apps/billing/EXPECTATIONS.md`)
+   - `## Category`
+   - Backticked `kebab-case` subject and concise single-line expectation text
+   - Brief provenance (current session or past session/turn it came from), plus whether it is `new` or a `potential override` of an existing rule
+5. **Always require explicit user accept/reject before writing.** Never silently auto-write suggested expectations to any `EXPECTATIONS.md` file. Wait for the user to accept, edit, or reject specific candidates, then write only the accepted ones using `initialize_expectations.py`.
 
 ## Opt-In Global Discovery Instruction
 

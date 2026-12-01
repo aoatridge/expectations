@@ -66,10 +66,12 @@ fetch_file "bin/expectations-ctl"
 fetch_file "skills/expectations/SKILL.md"
 fetch_file "skills/expectations/agents/openai.yaml"
 fetch_file "skills/expectations/scripts/initialize_expectations.py"
+fetch_file "skills/expectations/scripts/session_expectations.py"
 
 chmod +x \
     "$TMP_DIR/bin/expectations-ctl" \
-    "$TMP_DIR/skills/expectations/scripts/initialize_expectations.py"
+    "$TMP_DIR/skills/expectations/scripts/initialize_expectations.py" \
+    "$TMP_DIR/skills/expectations/scripts/session_expectations.py"
 
 # When piped through `curl ... | sh`, stdin is the script stream rather than the keyboard.
 # Attach interactive prompts to /dev/tty when a controlling terminal is available.
