@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import calendar
 import json
 import os
 import re
 import sys
 import tempfile
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +22,10 @@ except ImportError:  # pragma: no cover - Python < 3.11 fallback
 
 EXPECTATIONS_FILENAME = "EXPECTATIONS.md"
 SUBJECT_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+ISO_DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+EXPIRY_TAG_RE = re.compile(r"\s*\[expires\s*:\s*([^\]]*)\]\s*$", re.IGNORECASE)
+RELATIVE_DURATION_RE = re.compile(r"^(\d+)([dwm])$", re.IGNORECASE)
+DEFAULT_EXPIRING_WITHIN_DAYS = 3
 SUBCOMMANDS = frozenset(
     {"index", "locate", "audit", "relocate", "resolve", "validate", "remove", "list"}
 )
@@ -322,6 +328,173 @@ def validate_category(category: str) -> str:
     return category
 
 
+def parse_iso_date(raw: str, flag_name: str = "--expires") -> date:
+    """Strictly parse a YYYY-MM-DD calendar date or raise a clear ValueError."""
+    cleaned = raw.strip()
+    if not ISO_DATE_PATTERN.fullmatch(cleaned):
+        raise ValueError(
+            f"Invalid {flag_name} date '{raw}': expected YYYY-MM-DD format."
+        )
+    try:
+        return date.fromisoformat(cleaned)
+    except ValueError as error:
+        raise ValueError(
+            f"Invalid {flag_name} calendar date '{raw}': {error}"
+        ) from error
+
+
+def parse_relative_duration(spec: str, base_date: date) -> date:
+    """Parse a relative duration like 3d, 7d, 1w, 2w, 1m relative to base_date."""
+    cleaned = spec.strip()
+    match = RELATIVE_DURATION_RE.fullmatch(cleaned)
+    if not match:
+        raise ValueError(
+            f"Invalid --expires-in duration '{spec}': expected <N><unit> with unit in d, w, m "
+            "(for example: 3d, 7d, 1w, 2w, 1m)."
+        )
+    amount = int(match.group(1))
+    unit = match.group(2).lower()
+    if amount <= 0:
+        raise ValueError(
+            f"Invalid --expires-in duration '{spec}': duration must be a positive integer."
+        )
+    if unit == "d":
+        return base_date + timedelta(days=amount)
+    if unit == "w":
+        return base_date + timedelta(weeks=amount)
+    # unit == "m": calendar months, clamping day to target month length
+    total_months = (base_date.year * 12 + (base_date.month - 1)) + amount
+    target_year, target_month_zero = divmod(total_months, 12)
+    target_month = target_month_zero + 1
+    last_day = calendar.monthrange(target_year, target_month)[1]
+    target_day = min(base_date.day, last_day)
+    return date(target_year, target_month, target_day)
+
+
+def resolve_today(today: str | date | None = None) -> date:
+    """Return deterministic override date or local today()."""
+    if today is None:
+        return date.today()
+    if isinstance(today, date):
+        return today
+    return parse_iso_date(today, "--today")
+
+
+def resolve_expiry_date(
+    expires: str | date | None = None,
+    expires_in: str | None = None,
+    today: str | date | None = None,
+) -> date | None:
+    """Resolve --expires or --expires-in (never both) into a concrete date."""
+    if expires is not None and expires_in is not None:
+        raise ValueError("Cannot use --expires and --expires-in together; specify only one.")
+    if today is not None:
+        base_date = resolve_today(today)
+    else:
+        base_date = None
+    if expires is not None:
+        if isinstance(expires, date):
+            return expires
+        return parse_iso_date(expires, "--expires")
+    if expires_in is not None:
+        return parse_relative_duration(expires_in, base_date or date.today())
+    return None
+
+
+def extract_expiry(value: str) -> tuple[str, date | None, str | None]:
+    """Extract an optional trailing `[expires: YYYY-MM-DD]` tag without ever crashing.
+
+    Returns (clean_text, expiry_date_or_none, warning_or_none).
+    """
+    match = EXPIRY_TAG_RE.search(value)
+    if not match:
+        return value.strip(), None, None
+    raw_date = match.group(1).strip()
+    clean_text = value[: match.start()].strip()
+    if not ISO_DATE_PATTERN.fullmatch(raw_date):
+        return (
+            clean_text or value.strip(),
+            None,
+            f"Malformed expiry tag '[expires: {raw_date}]' (expected YYYY-MM-DD)",
+        )
+    try:
+        parsed_date = date.fromisoformat(raw_date)
+    except ValueError:
+        return (
+            clean_text or value.strip(),
+            None,
+            f"Malformed expiry tag '[expires: {raw_date}]' (invalid calendar date)",
+        )
+    return clean_text, parsed_date, None
+
+
+def evaluate_expiry(
+    value: str,
+    today: date,
+    expiring_within_days: int = DEFAULT_EXPIRING_WITHIN_DAYS,
+) -> dict[str, Any]:
+    """Evaluate expiry metadata for a single expectation value against today."""
+    if expiring_within_days < 0:
+        raise ValueError("--expiring-within-days must be a non-negative integer")
+    clean_text, exp_date, warning = extract_expiry(value)
+    if warning is not None:
+        return {
+            "text": clean_text,
+            "expires": None,
+            "expiry_status": "none",
+            "days_remaining": None,
+            "days_overdue": None,
+            "expiry_warning": warning,
+        }
+    if exp_date is None:
+        return {
+            "text": clean_text,
+            "expires": None,
+            "expiry_status": "none",
+            "days_remaining": None,
+            "days_overdue": None,
+            "expiry_warning": None,
+        }
+    delta = (exp_date - today).days
+    if delta < 0:
+        return {
+            "text": clean_text,
+            "expires": exp_date.isoformat(),
+            "expiry_status": "expired",
+            "days_remaining": None,
+            "days_overdue": -delta,
+            "expiry_warning": None,
+        }
+    if delta <= expiring_within_days:
+        return {
+            "text": clean_text,
+            "expires": exp_date.isoformat(),
+            "expiry_status": "expiring_soon",
+            "days_remaining": delta,
+            "days_overdue": None,
+            "expiry_warning": None,
+        }
+    return {
+        "text": clean_text,
+        "expires": exp_date.isoformat(),
+        "expiry_status": "valid",
+        "days_remaining": delta,
+        "days_overdue": None,
+        "expiry_warning": None,
+    }
+
+
+def apply_expiry_tag(value: str, expires_date: date | None) -> str:
+    """Attach a canonical trailing `[expires: YYYY-MM-DD]` tag when expires_date is set."""
+    cleaned = value.strip()
+    if expires_date is None:
+        return cleaned
+    base_text = EXPIRY_TAG_RE.sub("", cleaned).strip()
+    if not base_text:
+        raise ValueError("Expectation text cannot be empty when setting an expiry date")
+    return f"{base_text} [expires: {expires_date.isoformat()}]"
+
+
 def parse_expectations(content: str) -> dict[str, tuple[str, str]]:
     """Return active expectations and fail closed on malformed syntax or duplicates."""
     if content.startswith("\ufeff"):
@@ -395,17 +568,22 @@ def update_expectation(
     subject: str,
     value: str,
     category: str | None = None,
+    expires: str | date | None = None,
+    expires_in: str | None = None,
+    today: str | date | None = None,
 ) -> str:
     """Add, replace, or move one subject, then render a clean canonical file."""
     if not SUBJECT_PATTERN.fullmatch(subject):
         raise ValueError(f"Invalid expectation subject: {subject}")
     if not value.strip() or "\n" in value or "\r" in value:
         raise ValueError("Expectation must be a non-empty single line")
+    resolved_expiry = resolve_expiry_date(expires=expires, expires_in=expires_in, today=today)
+    final_value = apply_expiry_tag(value, resolved_expiry)
     expectations = parse_expectations(content)
     existing_category = expectations.get(subject, ("General", ""))[0]
     expectations[subject] = (
         validate_category(category) if category is not None else existing_category,
-        value.strip(),
+        final_value,
     )
     return render_expectations(expectations)
 
@@ -761,19 +939,31 @@ def initialize(
     strict_scope: bool = False,
     scope_confirmed: bool = False,
     allow_root: bool = False,
+    expires: str | date | None = None,
+    expires_in: str | None = None,
+    today: str | date | None = None,
 ) -> Path:
     """Validate first, then atomically create or surgically update EXPECTATIONS.md."""
     if (subject is None) != (expectation is None):
         raise ValueError("--subject and --expectation must be provided together")
     if category is not None and subject is None:
         raise ValueError("--category requires --subject and --expectation")
+    if (expires is not None or expires_in is not None) and subject is None:
+        raise ValueError("--expires and --expires-in require --subject and --expectation")
+    resolved_expiry = resolve_expiry_date(expires=expires, expires_in=expires_in, today=today)
 
     if is_global:
         expectations_file = get_global_expectations_path(global_file)
         content = _read_text_utf8(expectations_file) if expectations_file.exists() else FILE_HEADER
         parse_expectations(content)
         if subject is not None and expectation is not None:
-            content = update_expectation(content, subject, expectation, category)
+            content = update_expectation(
+                content,
+                subject,
+                expectation,
+                category,
+                expires=resolved_expiry,
+            )
         atomic_write_text(expectations_file, content)
         return expectations_file
 
@@ -817,7 +1007,13 @@ def initialize(
     content = _read_text_utf8(expectations_file) if expectations_file.exists() else FILE_HEADER
     parse_expectations(content)
     if subject is not None and expectation is not None:
-        content = update_expectation(content, subject, expectation, category)
+        content = update_expectation(
+            content,
+            subject,
+            expectation,
+            category,
+            expires=resolved_expiry,
+        )
     atomic_write_text(expectations_file, content)
     return expectations_file
 
@@ -827,8 +1023,13 @@ def resolve_expectations(
     root: Path | None = None,
     global_file: Path | None = None,
     include_global: bool = True,
+    today: str | date | None = None,
+    expiring_within_days: int = DEFAULT_EXPIRING_WITHIN_DAYS,
 ) -> dict[str, Any]:
     """Walk global base -> repo_root -> target and return merged expectations with provenance."""
+    if expiring_within_days < 0:
+        raise ValueError("--expiring-within-days must be a non-negative integer")
+    resolved_today = resolve_today(today)
     resolved_target = target.expanduser().resolve()
     if not resolved_target.exists():
         raise ValueError(f"Target path does not exist: {resolved_target}")
@@ -870,14 +1071,26 @@ def resolve_expectations(
                         "source_path": prev["source_path"],
                     }
                 )
-            active[subject] = {
+            expiry_info = evaluate_expiry(
+                value,
+                today=resolved_today,
+                expiring_within_days=expiring_within_days,
+            )
+            item: dict[str, Any] = {
                 "category": category,
                 "subject": subject,
                 "expectation": value,
                 "source": source_label,
                 "source_path": str(exp_file),
                 "overrides": overrides,
+                "expires": expiry_info["expires"],
+                "expiry_status": expiry_info["expiry_status"],
+                "days_remaining": expiry_info["days_remaining"],
+                "days_overdue": expiry_info["days_overdue"],
             }
+            if expiry_info["expiry_warning"] is not None:
+                item["expiry_warning"] = expiry_info["expiry_warning"]
+            active[subject] = item
 
     global_path = get_global_expectations_path(global_file)
     global_active = False
@@ -896,11 +1109,17 @@ def resolve_expectations(
         active.values(),
         key=lambda item: (item["category"].casefold(), item["subject"]),
     )
+    expired_count = sum(1 for item in ordered if item["expiry_status"] == "expired")
+    expiring_soon_count = sum(1 for item in ordered if item["expiry_status"] == "expiring_soon")
     return {
         "repo_root": str(repo_root),
         "target": str(resolved_target),
         "global_file": str(global_path),
         "global_active": global_active,
+        "as_of": resolved_today.isoformat(),
+        "expiring_within_days": expiring_within_days,
+        "expired_count": expired_count,
+        "expiring_soon_count": expiring_soon_count,
         "sources": sources,
         "expectations": ordered,
     }
@@ -937,7 +1156,35 @@ def format_resolved_markdown(result: dict[str, Any]) -> str:
             if item["overrides"]:
                 overridden_sources = ", ".join(f"`{o['source']}`" for o in item["overrides"])
                 provenance += f"; overrides: {overridden_sources}"
-            lines.append(f"- `{item['subject']}`: {item['expectation']} *({provenance})*")
+            expiry_note = ""
+            status = item.get("expiry_status", "none")
+            if status == "expired":
+                overdue = item.get("days_overdue", 0)
+                day_word = "day" if overdue == 1 else "days"
+                expiry_note = f" **[EXPIRED: {overdue} {day_word} overdue, expired {item['expires']}]**"
+            elif status == "expiring_soon":
+                remaining = item.get("days_remaining", 0)
+                if remaining == 0:
+                    expiry_note = f" **[EXPIRING SOON: expires today ({item['expires']}), 0 days remaining]**"
+                else:
+                    day_word = "day" if remaining == 1 else "days"
+                    expiry_note = (
+                        f" **[EXPIRING SOON: {remaining} {day_word} remaining, expires {item['expires']}]**"
+                    )
+            if item.get("expiry_warning"):
+                expiry_note += f" **[WARNING: {item['expiry_warning']}]**"
+            lines.append(f"- `{item['subject']}`: {item['expectation']}{expiry_note} *({provenance})*")
+
+    if result.get("expired_count", 0) > 0 or result.get("expiring_soon_count", 0) > 0:
+        lines.extend(
+            [
+                "",
+                f"> Note: {result.get('expired_count', 0)} expired and "
+                f"{result.get('expiring_soon_count', 0)} expiring-soon expectation(s) as of "
+                f"{result.get('as_of')}. Expired expectations remain active until reviewed and "
+                "removed, extended, or ignored by the user.",
+            ]
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -1019,15 +1266,51 @@ def remove_subject(
     return expectations_file, remaining
 
 
+def _build_rule_expiry_entries(
+    parsed: dict[str, tuple[str, str]],
+    today: date,
+    expiring_within_days: int,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Build per-rule expiry metadata entries and return (rules, expired_count, expiring_soon_count)."""
+    rules: list[dict[str, Any]] = []
+    expired_count = 0
+    expiring_soon_count = 0
+    for subject in sorted(parsed.keys()):
+        category, value = parsed[subject]
+        info = evaluate_expiry(value, today=today, expiring_within_days=expiring_within_days)
+        if info["expiry_status"] == "expired":
+            expired_count += 1
+        elif info["expiry_status"] == "expiring_soon":
+            expiring_soon_count += 1
+        record: dict[str, Any] = {
+            "subject": subject,
+            "category": category,
+            "expectation": value,
+            "expires": info["expires"],
+            "expiry_status": info["expiry_status"],
+            "days_remaining": info["days_remaining"],
+            "days_overdue": info["days_overdue"],
+        }
+        if info["expiry_warning"] is not None:
+            record["expiry_warning"] = info["expiry_warning"]
+        rules.append(record)
+    return rules, expired_count, expiring_soon_count
+
+
 def list_expectations(
     target: Path,
     root: Path | None = None,
     global_file: Path | None = None,
+    today: str | date | None = None,
+    expiring_within_days: int = DEFAULT_EXPIRING_WITHIN_DAYS,
 ) -> dict[str, Any]:
     """List all EXPECTATIONS.md files and rule counts under target (and global status).
 
     Collects per-file parse errors instead of aborting on the first malformed file.
     """
+    if expiring_within_days < 0:
+        raise ValueError("--expiring-within-days must be a non-negative integer")
+    resolved_today = resolve_today(today)
     resolved_target = target.expanduser().resolve()
     if not resolved_target.is_dir():
         raise ValueError(f"Target directory does not exist: {resolved_target}")
@@ -1037,6 +1320,8 @@ def list_expectations(
     entries: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     total_rules = 0
+    total_expired = 0
+    total_expiring_soon = 0
     for exp_file in files:
         rel_path = exp_file.relative_to(repo_root).as_posix()
         rel_scope = exp_file.parent.relative_to(repo_root).as_posix() or "."
@@ -1054,6 +1339,13 @@ def list_expectations(
             continue
         rule_count = len(parsed)
         total_rules += rule_count
+        rules, file_expired, file_expiring_soon = _build_rule_expiry_entries(
+            parsed,
+            today=resolved_today,
+            expiring_within_days=expiring_within_days,
+        )
+        total_expired += file_expired
+        total_expiring_soon += file_expiring_soon
         entries.append(
             {
                 "scope": rel_scope,
@@ -1062,6 +1354,9 @@ def list_expectations(
                 "rule_count": rule_count,
                 "categories": sorted({cat for cat, _ in parsed.values()}, key=str.casefold),
                 "subjects": sorted(parsed.keys()),
+                "rules": rules,
+                "expired_count": file_expired,
+                "expiring_soon_count": file_expiring_soon,
             }
         )
 
@@ -1073,6 +1368,9 @@ def list_expectations(
         "rule_count": 0,
         "categories": [],
         "subjects": [],
+        "rules": [],
+        "expired_count": 0,
+        "expiring_soon_count": 0,
     }
     if global_path.is_file():
         global_entry["exists"] = True
@@ -1089,20 +1387,34 @@ def list_expectations(
                 }
             )
         else:
+            g_rules, g_expired, g_expiring_soon = _build_rule_expiry_entries(
+                g_parsed,
+                today=resolved_today,
+                expiring_within_days=expiring_within_days,
+            )
+            total_expired += g_expired
+            total_expiring_soon += g_expiring_soon
             global_entry.update(
                 {
                     "rule_count": len(g_parsed),
                     "categories": sorted({cat for cat, _ in g_parsed.values()}, key=str.casefold),
                     "subjects": sorted(g_parsed.keys()),
+                    "rules": g_rules,
+                    "expired_count": g_expired,
+                    "expiring_soon_count": g_expiring_soon,
                 }
             )
 
     return {
         "repo_root": str(repo_root),
         "target": str(resolved_target),
+        "as_of": resolved_today.isoformat(),
+        "expiring_within_days": expiring_within_days,
         "global": global_entry,
         "file_count": len(entries),
         "total_rules": total_rules,
+        "expired_count": total_expired,
+        "expiring_soon_count": total_expiring_soon,
         "files": entries,
         "errors": errors,
     }
@@ -1112,20 +1424,40 @@ def build_startup_index(
     target: Path,
     root: Path | None = None,
     global_file: Path | None = None,
+    today: str | date | None = None,
+    expiring_within_days: int = DEFAULT_EXPIRING_WITHIN_DAYS,
 ) -> dict[str, Any]:
     """One-shot startup index mapping global + all project EXPECTATIONS.md files and app boundaries."""
+    if expiring_within_days < 0:
+        raise ValueError("--expiring-within-days must be a non-negative integer")
+    resolved_today = resolve_today(today)
     resolved_target = target.expanduser().resolve()
     if not resolved_target.exists():
         raise ValueError(f"Target path does not exist: {resolved_target}")
     target_dir = resolved_target if resolved_target.is_dir() else resolved_target.parent
     repo_root = resolve_repository_root(target_dir, root)
 
-    listing = list_expectations(repo_root, root=root, global_file=global_file)
+    listing = list_expectations(
+        repo_root,
+        root=root,
+        global_file=global_file,
+        today=resolved_today,
+        expiring_within_days=expiring_within_days,
+    )
     boundaries = discover_app_boundaries(repo_root)
-    audit = audit_expectations(repo_root, root=root, global_file=global_file, boundaries=boundaries)
+    audit = audit_expectations(
+        repo_root,
+        root=root,
+        global_file=global_file,
+        boundaries=boundaries,
+        today=resolved_today,
+        expiring_within_days=expiring_within_days,
+    )
 
     return {
         "repo_root": str(repo_root),
+        "as_of": resolved_today.isoformat(),
+        "expiring_within_days": expiring_within_days,
         "global": listing["global"],
         "file_count": listing["file_count"],
         "total_rules": listing["total_rules"],
@@ -1134,12 +1466,18 @@ def build_startup_index(
         "errors": listing["errors"],
         "app_boundaries": boundaries,
         "app_count": len(boundaries),
+        "expired_rules": audit["expired_rules"],
+        "expiring_soon_rules": audit["expiring_soon_rules"],
+        "malformed_expiry_tags": audit["malformed_expiry_tags"],
         "health": {
             "misplaced_rule_count": len(audit["misplaced_rules"]),
             "mixed_app_file_count": len(audit["mixed_app_files"]),
             "redundant_rule_count": len(audit["redundant_rules"]),
             "empty_file_count": len(audit["empty_files"]),
             "parse_error_count": len(listing["errors"]),
+            "expired_rule_count": len(audit["expired_rules"]),
+            "expiring_soon_rule_count": len(audit["expiring_soon_rules"]),
+            "malformed_expiry_count": len(audit["malformed_expiry_tags"]),
         },
     }
 
@@ -1186,6 +1524,34 @@ def format_startup_index_markdown(index_data: dict[str, Any]) -> str:
         for err in index_data["errors"]:
             lines.append(f"- `{err['file']}`: {err['error']}")
 
+    expired_rules = index_data.get("expired_rules", [])
+    expiring_soon_rules = index_data.get("expiring_soon_rules", [])
+    malformed_expiry_tags = index_data.get("malformed_expiry_tags", [])
+    if expired_rules or expiring_soon_rules or malformed_expiry_tags:
+        lines.extend(["", "## Expiring & Expired Expectations", ""])
+        for item in expired_rules:
+            overdue = item["days_overdue"]
+            day_word = "day" if overdue == 1 else "days"
+            lines.append(
+                f"- EXPIRED: `{item['subject']}` in `{item['file']}` "
+                f"(expired {item['expires']}, {overdue} {day_word} overdue) — still active until reviewed"
+            )
+        for item in expiring_soon_rules:
+            remaining = item["days_remaining"]
+            if remaining == 0:
+                rem_text = "expires today, 0 days remaining"
+            else:
+                day_word = "day" if remaining == 1 else "days"
+                rem_text = f"{remaining} {day_word} remaining"
+            lines.append(
+                f"- EXPIRING SOON: `{item['subject']}` in `{item['file']}` "
+                f"(expires {item['expires']}, {rem_text})"
+            )
+        for item in malformed_expiry_tags:
+            lines.append(
+                f"- MALFORMED EXPIRY TAG: `{item['subject']}` in `{item['file']}` ({item['warning']})"
+            )
+
     if index_data["app_boundaries"]:
         lines.extend(["", "## Detected App / Package Boundaries", ""])
         for boundary in index_data["app_boundaries"]:
@@ -1201,6 +1567,9 @@ def format_startup_index_markdown(index_data: dict[str, Any]) -> str:
         + health["redundant_rule_count"]
         + health["empty_file_count"]
         + health.get("parse_error_count", 0)
+        + health.get("expired_rule_count", 0)
+        + health.get("expiring_soon_rule_count", 0)
+        + health.get("malformed_expiry_count", 0)
     )
     if issues > 0:
         lines.extend(
@@ -1213,6 +1582,9 @@ def format_startup_index_markdown(index_data: dict[str, Any]) -> str:
                 f"- Redundant child rules detected: {health['redundant_rule_count']}",
                 f"- Empty EXPECTATIONS.md files: {health['empty_file_count']}",
                 f"- Malformed EXPECTATIONS.md files: {health.get('parse_error_count', 0)}",
+                f"- Expired expectations (review required): {health.get('expired_rule_count', 0)}",
+                f"- Expiring-soon expectations: {health.get('expiring_soon_rule_count', 0)}",
+                f"- Malformed expiry tags: {health.get('malformed_expiry_count', 0)}",
                 "- Run `audit` for details and `relocate` to split/move misplaced rules.",
             ]
         )
@@ -1225,11 +1597,16 @@ def audit_expectations(
     root: Path | None = None,
     global_file: Path | None = None,
     boundaries: list[dict[str, Any]] | None = None,
+    today: str | date | None = None,
+    expiring_within_days: int = DEFAULT_EXPIRING_WITHIN_DAYS,
 ) -> dict[str, Any]:
-    """Audit all EXPECTATIONS.md files for misplaced app rules, mixed-app files, duplicates, and empty files.
+    """Audit all EXPECTATIONS.md files for misplaced app rules, mixed-app files, duplicates, empty files, and expiry.
 
     Collects per-file parse errors instead of aborting on the first malformed file.
     """
+    if expiring_within_days < 0:
+        raise ValueError("--expiring-within-days must be a non-negative integer")
+    resolved_today = resolve_today(today)
     resolved_target = target.expanduser().resolve()
     if not resolved_target.exists():
         raise ValueError(f"Target path does not exist: {resolved_target}")
@@ -1266,6 +1643,60 @@ def audit_expectations(
     mixed_app_files: list[dict[str, Any]] = []
     redundant_rules: list[dict[str, Any]] = []
     empty_files: list[str] = []
+    expired_rules: list[dict[str, Any]] = []
+    expiring_soon_rules: list[dict[str, Any]] = []
+    malformed_expiry_tags: list[dict[str, Any]] = []
+
+    def _collect_expiry_finding(
+        scope: str,
+        rel_file: str,
+        subject: str,
+        category: str,
+        value: str,
+    ) -> str:
+        info = evaluate_expiry(
+            value,
+            today=resolved_today,
+            expiring_within_days=expiring_within_days,
+        )
+        if info["expiry_warning"] is not None:
+            malformed_expiry_tags.append(
+                {
+                    "scope": scope,
+                    "file": rel_file,
+                    "subject": subject,
+                    "category": category,
+                    "expectation": value,
+                    "warning": info["expiry_warning"],
+                }
+            )
+        elif info["expiry_status"] == "expired":
+            expired_rules.append(
+                {
+                    "scope": scope,
+                    "file": rel_file,
+                    "subject": subject,
+                    "category": category,
+                    "expectation": value,
+                    "expires": info["expires"],
+                    "expiry_status": "expired",
+                    "days_overdue": info["days_overdue"],
+                }
+            )
+        elif info["expiry_status"] == "expiring_soon":
+            expiring_soon_rules.append(
+                {
+                    "scope": scope,
+                    "file": rel_file,
+                    "subject": subject,
+                    "category": category,
+                    "expectation": value,
+                    "expires": info["expires"],
+                    "expiry_status": "expiring_soon",
+                    "days_remaining": info["days_remaining"],
+                }
+            )
+        return info["text"]
 
     for scope, parsed in sorted(parsed_by_scope.items()):
         exp_file = file_by_scope[scope]
@@ -1283,7 +1714,8 @@ def audit_expectations(
         targets_in_this_file: dict[str, list[str]] = {}
 
         for subject, (category, value) in sorted(parsed.items()):
-            combined = f"{subject} {category} {value}"
+            clean_text = _collect_expiry_finding(scope, rel_file, subject, category, value)
+            combined = f"{subject} {category} {clean_text}"
             matched = match_app_boundaries_in_text(
                 combined,
                 repo_root,
@@ -1422,7 +1854,8 @@ def audit_expectations(
             )
             g_parsed = {}
         for subject, (category, value) in sorted(g_parsed.items()):
-            for match in PATH_MENTION_RE.finditer(f"{subject} {category} {value}"):
+            clean_text = _collect_expiry_finding("global", str(global_path), subject, category, value)
+            for match in PATH_MENTION_RE.finditer(f"{subject} {category} {clean_text}"):
                 raw_rel = match.group(1).rstrip("/")
                 candidate = (repo_root / raw_rel).resolve()
                 try:
@@ -1459,14 +1892,28 @@ def audit_expectations(
 
     return {
         "repo_root": str(repo_root),
+        "as_of": resolved_today.isoformat(),
+        "expiring_within_days": expiring_within_days,
         "files_scanned": len(files),
         "app_count": len(boundaries),
         "misplaced_rules": misplaced_rules,
         "mixed_app_files": mixed_app_files,
         "redundant_rules": redundant_rules,
         "empty_files": empty_files,
+        "expired_rules": expired_rules,
+        "expiring_soon_rules": expiring_soon_rules,
+        "malformed_expiry_tags": malformed_expiry_tags,
         "errors": errors,
-        "clean": not (misplaced_rules or mixed_app_files or redundant_rules or empty_files or errors),
+        "clean": not (
+            misplaced_rules
+            or mixed_app_files
+            or redundant_rules
+            or empty_files
+            or expired_rules
+            or expiring_soon_rules
+            or malformed_expiry_tags
+            or errors
+        ),
     }
 
 
@@ -1480,13 +1927,41 @@ def format_audit_markdown(report: dict[str, Any]) -> str:
         f"- Status: {'CLEAN' if report['clean'] else 'ACTION NEEDED'}",
     ]
     if report["clean"]:
-        lines.extend(["", "No misplaced, mixed-app, redundant, or empty expectations detected."])
+        lines.extend(["", "No misplaced, mixed-app, redundant, empty, or expiring/expired expectations detected."])
         return "\n".join(lines) + "\n"
 
     if report.get("errors"):
         lines.extend(["", "## Parse Errors", ""])
         for err in report["errors"]:
             lines.append(f"- `{err['file']}`: {err['error']}")
+
+    if report.get("expired_rules"):
+        lines.extend(["", "## Expired Expectations (Review Required — Not Auto-Removed)", ""])
+        for item in report["expired_rules"]:
+            overdue = item["days_overdue"]
+            day_word = "day" if overdue == 1 else "days"
+            lines.append(
+                f"- `{item['subject']}` in `{item['file']}` expired {item['expires']} "
+                f"({overdue} {day_word} overdue) — still active until reviewed"
+            )
+
+    if report.get("expiring_soon_rules"):
+        lines.extend(["", "## Expiring Soon Expectations", ""])
+        for item in report["expiring_soon_rules"]:
+            remaining = item["days_remaining"]
+            if remaining == 0:
+                rem_text = "expires today, 0 days remaining"
+            else:
+                day_word = "day" if remaining == 1 else "days"
+                rem_text = f"{remaining} {day_word} remaining"
+            lines.append(
+                f"- `{item['subject']}` in `{item['file']}` expires {item['expires']} ({rem_text})"
+            )
+
+    if report.get("malformed_expiry_tags"):
+        lines.extend(["", "## Malformed Expiry Tags", ""])
+        for item in report["malformed_expiry_tags"]:
+            lines.append(f"- `{item['subject']}` in `{item['file']}`: {item['warning']}")
 
     if report["mixed_app_files"]:
         lines.extend(["", "## Mixed-App Files (Split Recommended)", ""])
@@ -1754,6 +2229,18 @@ def build_default_parser() -> argparse.ArgumentParser:
     parser.add_argument("--expectation")
     parser.add_argument("--category")
     parser.add_argument(
+        "--expires",
+        help="Optional concrete expiry date in YYYY-MM-DD format (cannot be combined with --expires-in).",
+    )
+    parser.add_argument(
+        "--expires-in",
+        help="Optional relative expiry duration like 3d, 7d, 1w, 2w, 1m; stored as a concrete YYYY-MM-DD date.",
+    )
+    parser.add_argument(
+        "--today",
+        help="Optional deterministic reference date (YYYY-MM-DD) for relative --expires-in calculations.",
+    )
+    parser.add_argument(
         "--global",
         dest="is_global",
         action="store_true",
@@ -1816,6 +2303,16 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     )
     index_parser.add_argument("--root", help="Explicit workspace root boundary.")
     index_parser.add_argument("--global-file", help="Override the global EXPECTATIONS.md path.")
+    index_parser.add_argument(
+        "--today",
+        help="Optional deterministic reference date (YYYY-MM-DD) for expiry evaluation.",
+    )
+    index_parser.add_argument(
+        "--expiring-within-days",
+        type=int,
+        default=DEFAULT_EXPIRING_WITHIN_DAYS,
+        help=f"Flag expectations expiring within N days as expiring_soon (default: {DEFAULT_EXPIRING_WITHIN_DAYS}).",
+    )
 
     locate_parser = subparsers.add_parser(
         "locate",
@@ -1846,6 +2343,16 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     )
     audit_parser.add_argument("--root", help="Explicit workspace root boundary.")
     audit_parser.add_argument("--global-file", help="Override the global EXPECTATIONS.md path.")
+    audit_parser.add_argument(
+        "--today",
+        help="Optional deterministic reference date (YYYY-MM-DD) for expiry evaluation.",
+    )
+    audit_parser.add_argument(
+        "--expiring-within-days",
+        type=int,
+        default=DEFAULT_EXPIRING_WITHIN_DAYS,
+        help=f"Flag expectations expiring within N days as expiring_soon (default: {DEFAULT_EXPIRING_WITHIN_DAYS}).",
+    )
 
     relocate_parser = subparsers.add_parser(
         "relocate",
@@ -1913,6 +2420,16 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Exclude the global EXPECTATIONS.md base layer.",
     )
+    resolve_parser.add_argument(
+        "--today",
+        help="Optional deterministic reference date (YYYY-MM-DD) for expiry evaluation.",
+    )
+    resolve_parser.add_argument(
+        "--expiring-within-days",
+        type=int,
+        default=DEFAULT_EXPIRING_WITHIN_DAYS,
+        help=f"Flag expectations expiring within N days as expiring_soon (default: {DEFAULT_EXPIRING_WITHIN_DAYS}).",
+    )
 
     validate_parser = subparsers.add_parser(
         "validate",
@@ -1955,8 +2472,56 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     list_parser.add_argument("--root", help="Explicit workspace root boundary.")
     list_parser.add_argument("--global-file", help="Override the global EXPECTATIONS.md path.")
     list_parser.add_argument("--json", action="store_true", help="Output list as JSON.")
+    list_parser.add_argument(
+        "--today",
+        help="Optional deterministic reference date (YYYY-MM-DD) for expiry evaluation.",
+    )
+    list_parser.add_argument(
+        "--expiring-within-days",
+        type=int,
+        default=DEFAULT_EXPIRING_WITHIN_DAYS,
+        help=f"Flag expectations expiring within N days as expiring_soon (default: {DEFAULT_EXPIRING_WITHIN_DAYS}).",
+    )
 
     return parser
+
+
+def _format_list_expiry_badge(expired_count: int, expiring_soon_count: int) -> str:
+    parts: list[str] = []
+    if expired_count:
+        parts.append(f"{expired_count} expired")
+    if expiring_soon_count:
+        parts.append(f"{expiring_soon_count} expiring soon")
+    return f" [{', '.join(parts)}]" if parts else ""
+
+
+def _format_list_expiry_details(rules: list[dict[str, Any]]) -> list[str]:
+    lines: list[str] = []
+    for rule in rules:
+        status = rule.get("expiry_status")
+        if status == "expired":
+            overdue = rule.get("days_overdue", 0)
+            day_word = "day" if overdue == 1 else "days"
+            lines.append(
+                f"  - [EXPIRED] `{rule['subject']}` "
+                f"(expired {rule['expires']}, {overdue} {day_word} overdue)"
+            )
+        elif status == "expiring_soon":
+            remaining = rule.get("days_remaining", 0)
+            if remaining == 0:
+                rem_text = "expires today, 0 days remaining"
+            else:
+                day_word = "day" if remaining == 1 else "days"
+                rem_text = f"{remaining} {day_word} remaining"
+            lines.append(
+                f"  - [EXPIRING SOON] `{rule['subject']}` "
+                f"(expires {rule['expires']}, {rem_text})"
+            )
+        if rule.get("expiry_warning"):
+            lines.append(
+                f"  - [WARNING] `{rule['subject']}`: {rule['expiry_warning']}"
+            )
+    return lines
 
 
 def run_subcommand(argv: list[str]) -> int:
@@ -1970,6 +2535,8 @@ def run_subcommand(argv: list[str]) -> int:
                 Path(args.repo_root),
                 root=root_path,
                 global_file=global_path,
+                today=args.today,
+                expiring_within_days=args.expiring_within_days,
             )
             if args.format == "json":
                 print(json.dumps(index_data, indent=2))
@@ -1996,6 +2563,8 @@ def run_subcommand(argv: list[str]) -> int:
                 Path(args.repo_root),
                 root=root_path,
                 global_file=global_path,
+                today=args.today,
+                expiring_within_days=args.expiring_within_days,
             )
             if args.format == "json":
                 print(json.dumps(report, indent=2))
@@ -2044,6 +2613,8 @@ def run_subcommand(argv: list[str]) -> int:
                 root=root_path,
                 global_file=global_path,
                 include_global=not args.no_global,
+                today=args.today,
+                expiring_within_days=args.expiring_within_days,
             )
             if args.format == "json":
                 print(json.dumps(result, indent=2))
@@ -2081,6 +2652,8 @@ def run_subcommand(argv: list[str]) -> int:
                 Path(args.repo_root),
                 root=root_path,
                 global_file=global_path,
+                today=args.today,
+                expiring_within_days=args.expiring_within_days,
             )
             if args.json:
                 print(json.dumps(summary, indent=2))
@@ -2088,13 +2661,25 @@ def run_subcommand(argv: list[str]) -> int:
             if summary["global"]["exists"]:
                 g_count = summary["global"]["rule_count"]
                 g_noun = "rule" if g_count == 1 else "rules"
-                print(f"global: {summary['global']['path']} ({g_count} {g_noun})")
+                g_badge = _format_list_expiry_badge(
+                    summary["global"].get("expired_count", 0),
+                    summary["global"].get("expiring_soon_count", 0),
+                )
+                print(f"global: {summary['global']['path']} ({g_count} {g_noun}){g_badge}")
+                for detail in _format_list_expiry_details(summary["global"].get("rules", [])):
+                    print(detail)
             if not summary["files"] and not summary.get("errors"):
                 print(f"No EXPECTATIONS.md files found under {summary['target']}.")
                 return 0
             for entry in summary["files"]:
                 noun = "rule" if entry["rule_count"] == 1 else "rules"
-                print(f"{entry['file']} ({entry['rule_count']} {noun})")
+                badge = _format_list_expiry_badge(
+                    entry.get("expired_count", 0),
+                    entry.get("expiring_soon_count", 0),
+                )
+                print(f"{entry['file']} ({entry['rule_count']} {noun}){badge}")
+                for detail in _format_list_expiry_details(entry.get("rules", [])):
+                    print(detail)
             for err in summary.get("errors", []):
                 print(f"ERROR {err['file']}: {err['error']}")
             print(
@@ -2135,6 +2720,9 @@ def run(arguments: list[str] | None = None) -> int:
             strict_scope=args.strict_scope,
             scope_confirmed=args.scope_confirmed,
             allow_root=args.allow_root,
+            expires=args.expires,
+            expires_in=args.expires_in,
+            today=args.today,
         )
     except (OSError, ValueError) as error:
         print(f"Error: {error}", file=sys.stderr)

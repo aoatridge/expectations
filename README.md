@@ -88,6 +88,20 @@ As your codebase evolves, the skill actively helps keep expectations clean and p
 - **Audit:** Detects misplaced app-specific rules sitting at the repo root or wrong folder, mixed-app files that combine rules from multiple apps, redundant child duplicates, and empty `EXPECTATIONS.md` files.
 - **Split & Relocate:** Atomically breaks apart mixed root or parent `EXPECTATIONS.md` files and moves each subject into its owning app directory, writing targets first so no rule is lost, pruning empty categories, and cleanly removing empty source files.
 
+### Short-Lived / Expiring Expectations
+
+Sometimes a rule is temporary — for example, a migration guardrail or a workaround tied to a sibling ticket that another developer is finishing. You can attach an optional concrete expiry date to any entry using a trailing `[expires: YYYY-MM-DD]` tag:
+
+```markdown
+## Migrations
+
+- `v1-fallback`: Keep the v1 checkout fallback enabled until BILL-42 ships. [expires: 2026-06-15]
+```
+
+- **Natural creation:** Ask your agent in plain language (for example, *"create an expectation that expires in a week"* or *"keep this workaround until June 15"*). The helper accepts `--expires YYYY-MM-DD` or relative durations via `--expires-in` (`3d`, `7d`, `1w`, `2w`, `1m`) and always stores the concrete `YYYY-MM-DD` date in `EXPECTATIONS.md`.
+- **100% backwards-compatible:** Plain expectations without an expiry tag continue to work identically.
+- **Surfaced, never auto-pruned:** `index`, `audit`, `list`, and `resolve` flag both **expired** rules (with how many days overdue they are) and **expiring-soon** rules (within 3 days by default, configurable with `--expiring-within-days`). Expired expectations are **never** automatically deleted or silently dropped — because another developer's sibling ticket may or may not have landed yet, the agent flags the date and asks whether you want to remove, extend, or ignore it.
+
 ### Managing Expectations
 
 You do not need any manual CLI commands to edit `EXPECTATIONS.md`:

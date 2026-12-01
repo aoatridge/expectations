@@ -1238,6 +1238,401 @@ class InitializeExpectationsTests(unittest.TestCase):
         self.assertEqual(len(data["inheritance_impact"]), 1)
         self.assertIn("apps/inventory", data["inheritance_impact"][0]["scopes_losing_inheritance"])
 
+    # --- Short-lived / expiring expectations ---
+
+    def test_expiry_creation_explicit_and_relative_durations_with_today(self):
+        repo = self.make_repository()
+        global_file = self.make_non_git_workspace() / "global_expectations.md"
+
+        # Explicit --expires YYYY-MM-DD
+        res_explicit = self.run_cli(
+            str(repo),
+            "--global-file", str(global_file),
+            "--category", "Migrations",
+            "--subject", "v1-fallback",
+            "--expectation", "Keep v1 fallback enabled for BILL-42.",
+            "--expires", "2026-06-15",
+        )
+        self.assertEqual(res_explicit.returncode, 0, res_explicit.stderr)
+
+        # Relative --expires-in 1w with deterministic --today
+        res_week = self.run_cli(
+            str(repo),
+            "--global-file", str(global_file),
+            "--category", "Migrations",
+            "--subject", "temp-flag",
+            "--expectation", "Do not remove checkout_v2 flag yet.",
+            "--expires-in", "1w",
+            "--today", "2026-06-01",
+        )
+        self.assertEqual(res_week.returncode, 0, res_week.stderr)
+
+        # Relative --expires-in 7d and 1m (including month-end clamping)
+        res_days = self.run_cli(
+            str(repo),
+            "--global-file", str(global_file),
+            "--category", "Migrations",
+            "--subject", "seven-day-rule",
+            "--expectation", "Keep debug logging on.",
+            "--expires-in", "7d",
+            "--today", "2026-06-01",
+        )
+        self.assertEqual(res_days.returncode, 0, res_days.stderr)
+
+        res_month = self.run_cli(
+            str(repo),
+            "--global-file", str(global_file),
+            "--category", "Migrations",
+            "--subject", "one-month-rule",
+            "--expectation", "Keep legacy webhook endpoint.",
+            "--expires-in", "1m",
+            "--today", "2026-01-31",
+        )
+        self.assertEqual(res_month.returncode, 0, res_month.stderr)
+
+        content = (repo / "EXPECTATIONS.md").read_text(encoding="utf-8")
+        self.assertIn(
+            "- `v1-fallback`: Keep v1 fallback enabled for BILL-42. [expires: 2026-06-15]",
+            content,
+        )
+        self.assertIn(
+            "- `temp-flag`: Do not remove checkout_v2 flag yet. [expires: 2026-06-08]",
+            content,
+        )
+        self.assertIn(
+            "- `seven-day-rule`: Keep debug logging on. [expires: 2026-06-08]",
+            content,
+        )
+        self.assertIn(
+            "- `one-month-rule`: Keep legacy webhook endpoint. [expires: 2026-02-28]",
+            content,
+        )
+        # Never store relative duration strings
+        self.assertNotIn("[expires: 1w]", content)
+        self.assertNotIn("[expires: 7d]", content)
+        self.assertNotIn("[expires: 1m]", content)
+
+        # Updating an existing expiring entry replaces its expiry cleanly without duplicating tags
+        res_extend = self.run_cli(
+            str(repo),
+            "--global-file", str(global_file),
+            "--category", "Migrations",
+            "--subject", "temp-flag",
+            "--expectation", "Do not remove checkout_v2 flag yet. [expires: 2026-06-08]",
+            "--expires-in", "2w",
+            "--today", "2026-06-08",
+        )
+        self.assertEqual(res_extend.returncode, 0, res_extend.stderr)
+        updated_content = (repo / "EXPECTATIONS.md").read_text(encoding="utf-8")
+        self.assertIn(
+            "- `temp-flag`: Do not remove checkout_v2 flag yet. [expires: 2026-06-22]",
+            updated_content,
+        )
+        self.assertEqual(updated_content.count("temp-flag"), 1)
+        self.assertNotIn("[expires: 2026-06-08] [expires:", updated_content)
+
+    def test_expiry_backwards_compatibility_and_malformed_tag_graceful_handling(self):
+        repo = self.make_repository()
+        global_file = self.make_non_git_workspace() / "global_expectations.md"
+        exp_file = repo / "EXPECTATIONS.md"
+        exp_file.write_text(
+            EXPECTED_FILE_HEADER
+            + "## General\n\n"
+            + "- `plain-rule`: Always use explicit types.\n"
+            + "- `bad-tag`: Keep fallback active. [expires: 2026-02-30]\n"
+            + "- `bad-format`: Keep shadow writes. [expires: next-week]\n",
+            encoding="utf-8",
+        )
+
+        # validate must NOT crash on malformed expiry tags
+        val = self.run_cli("validate", str(repo), "--global-file", str(global_file))
+        self.assertEqual(val.returncode, 0, val.stderr)
+
+        # resolve returns plain rule with status 'none' and surfaces warnings without crashing
+        res = self.run_cli(
+            "resolve", str(repo), "--global-file", str(global_file),
+            "--today", "2026-06-10", "--format", "json",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        res_data = json.loads(res.stdout)
+        by_subj = {item["subject"]: item for item in res_data["expectations"]}
+        self.assertEqual(by_subj["plain-rule"]["expires"], None)
+        self.assertEqual(by_subj["plain-rule"]["expiry_status"], "none")
+        self.assertEqual(by_subj["plain-rule"]["days_remaining"], None)
+        self.assertEqual(by_subj["plain-rule"]["days_overdue"], None)
+        self.assertIn("expiry_warning", by_subj["bad-tag"])
+        self.assertIn("expiry_warning", by_subj["bad-format"])
+
+        # audit and index report malformed expiry tags as findings without crashing
+        aud = self.run_cli(
+            "audit", str(repo), "--global-file", str(global_file),
+            "--today", "2026-06-10", "--format", "json",
+        )
+        self.assertEqual(aud.returncode, 0, aud.stderr)
+        aud_data = json.loads(aud.stdout)
+        self.assertFalse(aud_data["clean"])
+        malformed_subjs = {item["subject"] for item in aud_data["malformed_expiry_tags"]}
+        self.assertEqual(malformed_subjs, {"bad-tag", "bad-format"})
+
+        idx = self.run_cli(
+            "index", str(repo), "--global-file", str(global_file),
+            "--today", "2026-06-10", "--format", "json",
+        )
+        self.assertEqual(idx.returncode, 0, idx.stderr)
+        idx_data = json.loads(idx.stdout)
+        self.assertEqual(idx_data["health"]["malformed_expiry_count"], 2)
+
+    def test_expiry_correlation_in_index_audit_list_and_resolve(self):
+        repo = self.make_repository()
+        global_file = self.make_non_git_workspace() / "global_expectations.md"
+        exp_file = repo / "EXPECTATIONS.md"
+        exp_file.write_text(
+            EXPECTED_FILE_HEADER
+            + "## General\n\n"
+            + "- `plain-rule`: Permanent rule with no expiry.\n"
+            + "- `valid-rule`: Valid future rule. [expires: 2026-06-20]\n"
+            + "- `soon-rule`: Expiring in 2 days. [expires: 2026-06-12]\n"
+            + "- `today-rule`: Expiring today. [expires: 2026-06-10]\n"
+            + "- `expired-rule`: Expired 3 days ago. [expires: 2026-06-07]\n",
+            encoding="utf-8",
+        )
+        today = "2026-06-10"
+
+        # 1. resolve (JSON + Markdown)
+        res_json = self.run_cli(
+            "resolve", str(repo), "--global-file", str(global_file),
+            "--today", today, "--format", "json",
+        )
+        self.assertEqual(res_json.returncode, 0, res_json.stderr)
+        rdata = json.loads(res_json.stdout)
+        self.assertEqual(rdata["as_of"], today)
+        self.assertEqual(rdata["expired_count"], 1)
+        self.assertEqual(rdata["expiring_soon_count"], 2)
+        rmap = {item["subject"]: item for item in rdata["expectations"]}
+        self.assertEqual(rmap["plain-rule"]["expiry_status"], "none")
+        self.assertIsNone(rmap["plain-rule"]["expires"])
+        self.assertEqual(rmap["valid-rule"]["expiry_status"], "valid")
+        self.assertEqual(rmap["valid-rule"]["days_remaining"], 10)
+        self.assertIsNone(rmap["valid-rule"]["days_overdue"])
+        self.assertEqual(rmap["soon-rule"]["expiry_status"], "expiring_soon")
+        self.assertEqual(rmap["soon-rule"]["days_remaining"], 2)
+        self.assertEqual(rmap["today-rule"]["expiry_status"], "expiring_soon")
+        self.assertEqual(rmap["today-rule"]["days_remaining"], 0)
+        self.assertIsNone(rmap["today-rule"]["days_overdue"])
+        self.assertEqual(rmap["expired-rule"]["expiry_status"], "expired")
+        self.assertEqual(rmap["expired-rule"]["days_overdue"], 3)
+        self.assertIsNone(rmap["expired-rule"]["days_remaining"])
+
+        res_md = self.run_cli(
+            "resolve", str(repo), "--global-file", str(global_file), "--today", today,
+        )
+        self.assertEqual(res_md.returncode, 0, res_md.stderr)
+        self.assertIn("EXPIRED: 3 days overdue", res_md.stdout)
+        self.assertIn("expires today (2026-06-10), 0 days remaining", res_md.stdout)
+        self.assertIn("2 days remaining", res_md.stdout)
+
+        # 2. list (JSON + text)
+        lst_json = self.run_cli(
+            "list", str(repo), "--global-file", str(global_file),
+            "--today", today, "--json",
+        )
+        self.assertEqual(lst_json.returncode, 0, lst_json.stderr)
+        ldata = json.loads(lst_json.stdout)
+        self.assertEqual(ldata["expired_count"], 1)
+        self.assertEqual(ldata["expiring_soon_count"], 2)
+        lmap = {r["subject"]: r for r in ldata["files"][0]["rules"]}
+        self.assertEqual(lmap["expired-rule"]["expiry_status"], "expired")
+        self.assertEqual(lmap["expired-rule"]["days_overdue"], 3)
+        self.assertEqual(lmap["today-rule"]["expiry_status"], "expiring_soon")
+        self.assertEqual(lmap["today-rule"]["days_remaining"], 0)
+        self.assertEqual(lmap["valid-rule"]["expiry_status"], "valid")
+        self.assertEqual(lmap["plain-rule"]["expiry_status"], "none")
+
+        lst_txt = self.run_cli(
+            "list", str(repo), "--global-file", str(global_file), "--today", today,
+        )
+        self.assertEqual(lst_txt.returncode, 0, lst_txt.stderr)
+        self.assertIn("[1 expired, 2 expiring soon]", lst_txt.stdout)
+        self.assertIn("[EXPIRED] `expired-rule`", lst_txt.stdout)
+        self.assertIn("[EXPIRING SOON] `today-rule`", lst_txt.stdout)
+
+        # 3. audit (JSON + Markdown) + configurable --expiring-within-days
+        aud_json = self.run_cli(
+            "audit", str(repo), "--global-file", str(global_file),
+            "--today", today, "--format", "json",
+        )
+        self.assertEqual(aud_json.returncode, 0, aud_json.stderr)
+        adata = json.loads(aud_json.stdout)
+        self.assertFalse(adata["clean"])
+        self.assertEqual(len(adata["expired_rules"]), 1)
+        self.assertEqual(adata["expired_rules"][0]["subject"], "expired-rule")
+        self.assertEqual(adata["expired_rules"][0]["days_overdue"], 3)
+        self.assertEqual(
+            {r["subject"]: r["days_remaining"] for r in adata["expiring_soon_rules"]},
+            {"soon-rule": 2, "today-rule": 0},
+        )
+
+        # With --expiring-within-days 1, soon-rule (2 days away) becomes valid
+        aud_tight = self.run_cli(
+            "audit", str(repo), "--global-file", str(global_file),
+            "--today", today, "--expiring-within-days", "1", "--format", "json",
+        )
+        self.assertEqual(aud_tight.returncode, 0, aud_tight.stderr)
+        adata_tight = json.loads(aud_tight.stdout)
+        self.assertEqual(
+            [r["subject"] for r in adata_tight["expiring_soon_rules"]],
+            ["today-rule"],
+        )
+
+        aud_md = self.run_cli(
+            "audit", str(repo), "--global-file", str(global_file), "--today", today,
+        )
+        self.assertEqual(aud_md.returncode, 0, aud_md.stderr)
+        self.assertIn("## Expired Expectations", aud_md.stdout)
+        self.assertIn("3 days overdue", aud_md.stdout)
+        self.assertIn("## Expiring Soon Expectations", aud_md.stdout)
+
+        # 4. index (JSON + Markdown)
+        idx_json = self.run_cli(
+            "index", str(repo), "--global-file", str(global_file),
+            "--today", today, "--format", "json",
+        )
+        self.assertEqual(idx_json.returncode, 0, idx_json.stderr)
+        idata = json.loads(idx_json.stdout)
+        self.assertEqual(idata["health"]["expired_rule_count"], 1)
+        self.assertEqual(idata["health"]["expiring_soon_rule_count"], 2)
+        self.assertEqual(idata["expired_rules"][0]["days_overdue"], 3)
+
+        idx_md = self.run_cli(
+            "index", str(repo), "--global-file", str(global_file), "--today", today,
+        )
+        self.assertEqual(idx_md.returncode, 0, idx_md.stderr)
+        self.assertIn("## Expiring & Expired Expectations", idx_md.stdout)
+        self.assertIn("EXPIRED: `expired-rule`", idx_md.stdout)
+        self.assertIn("3 days overdue", idx_md.stdout)
+        self.assertIn("EXPIRING SOON: `today-rule`", idx_md.stdout)
+
+    def test_expired_entries_never_auto_pruned_or_silently_dropped(self):
+        repo = self.make_repository()
+        global_file = self.make_non_git_workspace() / "global_expectations.md"
+        exp_file = repo / "EXPECTATIONS.md"
+        original_text = (
+            EXPECTED_FILE_HEADER
+            + "## Temporary\n\n"
+            + "- `old-ticket-guard`: Keep legacy parser until TICKET-99 lands. [expires: 2025-01-01]\n"
+        )
+        exp_file.write_text(original_text, encoding="utf-8")
+        original_bytes = exp_file.read_bytes()
+
+        commands = [
+            ("index", str(repo), "--global-file", str(global_file), "--today", "2026-06-10"),
+            ("index", str(repo), "--global-file", str(global_file), "--today", "2026-06-10", "--format", "json"),
+            ("audit", str(repo), "--global-file", str(global_file), "--today", "2026-06-10"),
+            ("audit", str(repo), "--global-file", str(global_file), "--today", "2026-06-10", "--format", "json"),
+            ("list", str(repo), "--global-file", str(global_file), "--today", "2026-06-10"),
+            ("list", str(repo), "--global-file", str(global_file), "--today", "2026-06-10", "--json"),
+            ("resolve", str(repo), "--global-file", str(global_file), "--today", "2026-06-10"),
+            ("resolve", str(repo), "--global-file", str(global_file), "--today", "2026-06-10", "--format", "json"),
+            ("validate", str(repo), "--global-file", str(global_file)),
+        ]
+        for cmd in commands:
+            with self.subTest(cmd=cmd):
+                proc = self.run_cli(*cmd)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                # File bytes must be completely unchanged — never auto-pruned
+                self.assertEqual(exp_file.read_bytes(), original_bytes)
+                if cmd[0] in ("index", "audit", "list", "resolve"):
+                    self.assertIn("old-ticket-guard", proc.stdout)
+
+    def test_expiry_invalid_inputs_rejected(self):
+        repo = self.make_repository()
+        global_file = self.make_non_git_workspace() / "global_expectations.md"
+
+        invalid_cases = [
+            (
+                "invalid calendar date",
+                [
+                    str(repo), "--global-file", str(global_file),
+                    "--subject", "rule-a", "--expectation", "Keep rule.",
+                    "--expires", "2026-02-30",
+                ],
+            ),
+            (
+                "non-iso date",
+                [
+                    str(repo), "--global-file", str(global_file),
+                    "--subject", "rule-a", "--expectation", "Keep rule.",
+                    "--expires", "next-week",
+                ],
+            ),
+            (
+                "invalid relative duration unit",
+                [
+                    str(repo), "--global-file", str(global_file),
+                    "--subject", "rule-a", "--expectation", "Keep rule.",
+                    "--expires-in", "1y",
+                ],
+            ),
+            (
+                "zero relative duration",
+                [
+                    str(repo), "--global-file", str(global_file),
+                    "--subject", "rule-a", "--expectation", "Keep rule.",
+                    "--expires-in", "0d",
+                ],
+            ),
+            (
+                "both --expires and --expires-in",
+                [
+                    str(repo), "--global-file", str(global_file),
+                    "--subject", "rule-a", "--expectation", "Keep rule.",
+                    "--expires", "2026-06-15", "--expires-in", "1w",
+                ],
+            ),
+            (
+                "invalid --today",
+                [
+                    str(repo), "--global-file", str(global_file),
+                    "--subject", "rule-a", "--expectation", "Keep rule.",
+                    "--expires-in", "1w", "--today", "2026-99-99",
+                ],
+            ),
+            (
+                "--expires without --subject",
+                [
+                    str(repo), "--global-file", str(global_file),
+                    "--expires", "2026-06-15",
+                ],
+            ),
+            (
+                "negative --expiring-within-days",
+                [
+                    "audit", str(repo), "--global-file", str(global_file),
+                    "--expiring-within-days", "-1",
+                ],
+            ),
+        ]
+        for label, args in invalid_cases:
+            with self.subTest(case=label):
+                proc = self.run_cli(*args)
+                self.assertNotEqual(proc.returncode, 0, f"Expected failure for {label}")
+                self.assertTrue(proc.stderr.strip(), f"Expected clear error message for {label}")
+
+    def test_skill_markdown_documents_short_lived_expectations_and_no_auto_prune(self):
+        skill_text = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+        lowered = skill_text.lower()
+
+        self.assertIn("[expires: YYYY-MM-DD]", skill_text)
+        self.assertIn("--expires-in", skill_text)
+        self.assertIn("--expires", skill_text)
+        self.assertIn("short-lived", lowered)
+        # Conversational review guidance
+        self.assertIn("want to remove it", lowered)
+        # Explicit no-auto-prune rule and sibling-ticket rationale
+        self.assertIn("never auto-prune", lowered)
+        self.assertIn("sibling ticket", lowered)
+        self.assertIn("human decides", lowered)
+
 
 if __name__ == "__main__":
     unittest.main()
