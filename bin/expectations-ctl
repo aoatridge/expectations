@@ -1,0 +1,1164 @@
+#!/usr/bin/env python3
+"""Multi-harness installer, uninstaller, and status controller for expectations."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+PACKAGE_NAME = "expectations"
+SKILL_NAME = "initialize-expectations"
+MANIFEST_SCHEMA_VERSION = 1
+IGNORED_NAMES = {".DS_Store", "__pycache__"}
+IGNORED_SUFFIXES = (".pyc", ".pyo")
+
+KNOWN_HARNESSES: dict[str, tuple[str, str]] = {
+    "claude": (".claude", "skills"),
+    "codex": (".codex", "skills"),
+    "cursor": (".cursor", "skills"),
+}
+
+
+class ControllerError(Exception):
+    """Raised when an installer/uninstaller operation fails closed."""
+
+
+def get_home_dir() -> Path:
+    """Return the user's home directory, respecting $HOME and resolving symlinks."""
+    env_home = os.environ.get("HOME")
+    base = Path(env_home).expanduser() if env_home else Path.home()
+    return base.resolve()
+
+
+def get_store_dir() -> Path:
+    """Return the canonical user-local store directory."""
+    xdg_data_home = os.environ.get("XDG_DATA_HOME", "").strip()
+    if xdg_data_home:
+        return Path(xdg_data_home).expanduser().resolve() / PACKAGE_NAME
+    return get_home_dir() / ".local" / "share" / PACKAGE_NAME
+
+
+def get_cli_shim_path() -> Path:
+    """Return the user-local CLI shim path."""
+    return get_home_dir() / ".local" / "bin" / "expectations-ctl"
+
+
+def get_manifest_path(store_dir: Path | None = None) -> Path:
+    return (store_dir or get_store_dir()) / "manifest.json"
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def iter_payload_files(root: Path) -> list[Path]:
+    """Return sorted relative file paths under root, skipping transient junk."""
+    files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_NAMES)
+        for filename in sorted(filenames):
+            if filename in IGNORED_NAMES or filename.endswith(IGNORED_SUFFIXES):
+                continue
+            full_path = Path(dirpath) / filename
+            files.append(full_path.relative_to(root))
+    return sorted(files)
+
+
+def hash_directory(root: Path) -> dict[str, str]:
+    """Return {posix_relative_path: sha256} for all payload files in root."""
+    result: dict[str, str] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_NAMES)
+        for filename in sorted(filenames):
+            if filename in IGNORED_NAMES or filename.endswith(IGNORED_SUFFIXES):
+                continue
+            full_path = Path(dirpath) / filename
+            rel = full_path.relative_to(root).as_posix()
+            result[rel] = sha256_file(full_path)
+    return result
+
+
+def copy_skill_tree(src: Path, dst: Path) -> dict[str, str]:
+    """Copy skill payload from src to dst and return {rel_posix: sha256}."""
+    dst.mkdir(parents=True, exist_ok=True)
+    hashes: dict[str, str] = {}
+    for rel in iter_payload_files(src):
+        src_file = src / rel
+        dst_file = dst / rel
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_file, dst_file)
+        hashes[rel.as_posix()] = sha256_file(dst_file)
+    return hashes
+
+
+def ensure_executable(path: Path) -> None:
+    mode = path.stat().st_mode
+    path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, indent=2, sort_keys=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".manifest-", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        os.replace(tmp_name, path)
+    except BaseException:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def mkdir_tracking(directory: Path, created_dirs: list[str]) -> None:
+    """Create directory and any missing parents, recording every newly created dir."""
+    missing: list[Path] = []
+    current = directory
+    while not current.exists():
+        missing.append(current)
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    for path in reversed(missing):
+        path.mkdir()
+        path_str = str(path)
+        if path_str not in created_dirs:
+            created_dirs.append(path_str)
+
+
+def detect_git_metadata(repo_root: Path) -> dict[str, str | None]:
+    """Read git commit, branch/ref, and origin URL if repo_root is a git repo."""
+    def _git(*args: str) -> str | None:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo_root), *args],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+        except OSError:
+            return None
+        if proc.returncode != 0:
+            return None
+        value = proc.stdout.strip()
+        return value or None
+
+    return {
+        "git_commit": _git("rev-parse", "HEAD"),
+        "git_ref": _git("rev-parse", "--abbrev-ref", "HEAD"),
+        "remote_url": _git("config", "--get", "remote.origin.url"),
+    }
+
+
+def validate_source_root(source_root: Path) -> tuple[str, Path, Path]:
+    """Validate that source_root has VERSION, bin/expectations-ctl, and skill files."""
+    version_file = source_root / "VERSION"
+    ctl_file = source_root / "bin" / "expectations-ctl"
+    skill_dir = source_root / "skills" / SKILL_NAME
+    skill_md = skill_dir / "SKILL.md"
+    skill_script = skill_dir / "scripts" / "initialize_expectations.py"
+
+    missing = [
+        p for p in (version_file, ctl_file, skill_dir, skill_md, skill_script)
+        if not p.exists()
+    ]
+    if missing:
+        missing_list = ", ".join(str(p) for p in missing)
+        raise ControllerError(f"Invalid source repository {source_root}; missing: {missing_list}")
+
+    version = version_file.read_text(encoding="utf-8").strip()
+    if not version:
+        raise ControllerError(f"VERSION file is empty: {version_file}")
+    return version, ctl_file, skill_dir
+
+
+def resolve_source_root(editable: str | None) -> Path:
+    if editable is not None:
+        return Path(editable).expanduser().resolve()
+    return Path(__file__).resolve().parents[1]
+
+
+def parse_custom_target(spec: str) -> tuple[str, Path]:
+    if "=" not in spec:
+        raise ControllerError(f"Invalid --target '{spec}': expected <name>=<dir>")
+    name, raw_dir = spec.split("=", 1)
+    name = name.strip()
+    raw_dir = raw_dir.strip()
+    if not name or not raw_dir:
+        raise ControllerError(f"Invalid --target '{spec}': both name and dir are required")
+    target_parent = Path(raw_dir).expanduser()
+    if not target_parent.is_absolute():
+        target_parent = (Path.cwd() / target_parent)
+    # Resolve existing prefix while preserving non-existent tail components
+    resolved_parent = resolve_path_preserve_tail(target_parent)
+    return name, resolved_parent / SKILL_NAME
+
+
+def resolve_path_preserve_tail(path: Path) -> Path:
+    """Resolve symlinks in the deepest existing ancestor while keeping non-existent tail."""
+    tail: list[str] = []
+    current = path
+    while not current.exists() and not current.is_symlink():
+        tail.append(current.name)
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    base = current.resolve() if current.exists() else current
+    for part in reversed(tail):
+        base = base / part
+    return base
+
+
+def resolve_install_targets(
+    harnesses_arg: list[str] | None,
+    install_all: bool,
+    custom_targets: list[str] | None,
+) -> list[tuple[str, Path]]:
+    """Determine (harness_name, install_path) pairs according to flags or auto-detection."""
+    home = get_home_dir()
+    selected: list[tuple[str, Path]] = []
+    seen_names: set[str] = set()
+
+    def _add(name: str, path: Path) -> None:
+        if name not in seen_names:
+            seen_names.add(name)
+            selected.append((name, path))
+
+    explicit = bool(harnesses_arg or install_all or custom_targets)
+
+    if install_all:
+        for name, (home_sub, skills_sub) in KNOWN_HARNESSES.items():
+            _add(name, home / home_sub / skills_sub / SKILL_NAME)
+
+    if harnesses_arg:
+        for raw_group in harnesses_arg:
+            for item in raw_group.split(","):
+                name = item.strip().lower()
+                if not name:
+                    continue
+                if name not in KNOWN_HARNESSES:
+                    known = ", ".join(sorted(KNOWN_HARNESSES))
+                    raise ControllerError(
+                        f"Unknown harness '{name}'. Supported harnesses: {known}"
+                    )
+                home_sub, skills_sub = KNOWN_HARNESSES[name]
+                _add(name, home / home_sub / skills_sub / SKILL_NAME)
+
+    if custom_targets:
+        for spec in custom_targets:
+            name, path = parse_custom_target(spec)
+            _add(name, path)
+
+    if not explicit:
+        for name, (home_sub, skills_sub) in KNOWN_HARNESSES.items():
+            if (home / home_sub).is_dir():
+                _add(name, home / home_sub / skills_sub / SKILL_NAME)
+
+    return selected
+
+
+def load_manifest(store_dir: Path) -> dict[str, Any] | None:
+    manifest_path = get_manifest_path(store_dir)
+    if not manifest_path.exists():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ControllerError(f"Failed to read manifest {manifest_path}: {error}") from error
+    if not isinstance(data, dict):
+        raise ControllerError(f"Manifest {manifest_path} is malformed")
+    return data
+
+
+def check_symlink_ownership(path: Path, expected_target: str) -> tuple[str, str | None]:
+    """Return (status, error_message) for a symlink-managed path."""
+    if not path.exists() and not path.is_symlink():
+        return "missing", None
+    if not path.is_symlink():
+        return "modified", f"{path} is not a symlink (expected symlink to {expected_target})"
+    actual = os.readlink(path)
+    if actual != expected_target:
+        return "modified", f"{path} points to {actual!r} (expected {expected_target!r})"
+    return "ok", None
+
+
+def check_copy_file_ownership(path: Path, expected_sha256: str) -> tuple[str, str | None]:
+    """Return (status, error_message) for a copied file."""
+    if not path.exists() and not path.is_symlink():
+        return "missing", None
+    if path.is_symlink() or not path.is_file():
+        return "modified", f"{path} is not a regular file"
+    actual = sha256_file(path)
+    if actual != expected_sha256:
+        return "modified", f"{path} has been modified (SHA-256 mismatch)"
+    return "ok", None
+
+
+def check_copy_dir_ownership(path: Path, expected_files: dict[str, str]) -> tuple[str, str | None]:
+    """Return (status, error_message) for a copied skill directory."""
+    if not path.exists() and not path.is_symlink():
+        return "missing", None
+    if path.is_symlink() or not path.is_dir():
+        return "modified", f"{path} is not a directory"
+    actual_files = hash_directory(path)
+    extra = sorted(set(actual_files) - set(expected_files))
+    if extra:
+        return "modified", f"{path} contains unmanaged file(s): {', '.join(extra)}"
+    missing = sorted(set(expected_files) - set(actual_files))
+    if missing:
+        return "modified", f"{path} is missing expected file(s): {', '.join(missing)}"
+    changed = sorted(
+        rel for rel, expected_hash in expected_files.items()
+        if actual_files.get(rel) != expected_hash
+    )
+    if changed:
+        return "modified", f"{path} has user-modified file(s): {', '.join(changed)}"
+    return "ok", None
+
+
+def check_entry_ownership(entry: dict[str, Any], is_dir: bool) -> tuple[str, str | None]:
+    path = Path(entry["path"])
+    mode = entry.get("mode")
+    if mode == "symlink":
+        return check_symlink_ownership(path, entry["target"])
+    if mode == "copy":
+        if is_dir:
+            return check_copy_dir_ownership(path, entry.get("files", {}))
+        return check_copy_file_ownership(path, entry["sha256"])
+    return "modified", f"{path} has unknown install mode {mode!r}"
+
+
+def remove_path(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    source_root = resolve_source_root(args.editable)
+    version, src_ctl, src_skill_dir = validate_source_root(source_root)
+    editable = args.editable is not None
+    mode = args.mode
+
+    targets = resolve_install_targets(args.harnesses, args.all, args.target)
+    if not targets:
+        raise ControllerError(
+            "No supported harness directories detected (~/.claude, ~/.codex, ~/.cursor). "
+            "Specify --harnesses, --all, or --target <name>=<dir>."
+        )
+
+    store_dir = get_store_dir()
+    cli_shim = get_cli_shim_path()
+    existing_manifest = load_manifest(store_dir)
+
+    existing_targets_by_path: dict[str, dict[str, Any]] = {}
+    existing_shim: dict[str, Any] | None = None
+    if existing_manifest:
+        for entry in existing_manifest.get("targets", []):
+            existing_targets_by_path[entry["path"]] = entry
+        existing_shim = existing_manifest.get("cli_shim")
+
+    # Pre-flight ownership & conflict checks (fail closed before any mutation)
+    conflicts: list[str] = []
+    if cli_shim.exists() or cli_shim.is_symlink():
+        if existing_shim and existing_shim.get("path") == str(cli_shim):
+            status, err = check_entry_ownership(existing_shim, is_dir=False)
+            if status == "modified" and not args.force:
+                conflicts.append(f"CLI shim modified: {err}")
+        elif not args.force:
+            conflicts.append(f"CLI shim already exists and is unmanaged: {cli_shim}")
+
+    for _, target_path in targets:
+        if target_path.exists() or target_path.is_symlink():
+            prev = existing_targets_by_path.get(str(target_path))
+            if prev is not None:
+                status, err = check_entry_ownership(prev, is_dir=True)
+                if status == "modified" and not args.force:
+                    conflicts.append(f"Target modified: {err}")
+            elif not args.force:
+                conflicts.append(f"Target already exists and is unmanaged: {target_path}")
+
+    if conflicts:
+        details = "\n  - ".join(conflicts)
+        raise ControllerError(
+            f"Refusing to overwrite modified or unmanaged path(s) (use --force to override):\n  - {details}"
+        )
+
+    # Determine where symlinks will point
+    if editable and mode == "symlink":
+        ctl_target = src_ctl
+        skill_target = src_skill_dir
+    else:
+        ctl_target = store_dir / "bin" / "expectations-ctl"
+        skill_target = store_dir / "skills" / SKILL_NAME
+
+    if args.dry_run:
+        print(f"[dry-run] Would install {PACKAGE_NAME} {version} (mode={mode}, editable={editable})")
+        print(f"[dry-run] Source: {source_root}")
+        print(f"[dry-run] Store:  {store_dir}")
+        print(f"[dry-run] CLI:    {cli_shim} -> {ctl_target if mode == 'symlink' else '(copy)'}")
+        for harness, target_path in targets:
+            dest = str(skill_target) if mode == "symlink" else "(copy)"
+            print(f"[dry-run] Target [{harness}]: {target_path} -> {dest}")
+        return 0
+
+    created_dirs: list[str] = []
+    if existing_manifest:
+        for d in existing_manifest.get("created_dirs", []):
+            if d not in created_dirs:
+                created_dirs.append(d)
+
+    # Create canonical store
+    mkdir_tracking(store_dir, created_dirs)
+
+    # Populate store payload when not doing editable symlink
+    if not (editable and mode == "symlink"):
+        store_bin = store_dir / "bin"
+        store_skills = store_dir / "skills" / SKILL_NAME
+        store_bin.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source_root / "VERSION", store_dir / "VERSION")
+        shutil.copy2(src_ctl, store_bin / "expectations-ctl")
+        ensure_executable(store_bin / "expectations-ctl")
+        if store_skills.exists() or store_skills.is_symlink():
+            remove_path(store_skills)
+        copy_skill_tree(src_skill_dir, store_skills)
+        store_script = store_skills / "scripts" / "initialize_expectations.py"
+        if store_script.exists():
+            ensure_executable(store_script)
+
+    # Install CLI shim
+    mkdir_tracking(cli_shim.parent, created_dirs)
+    if cli_shim.exists() or cli_shim.is_symlink():
+        remove_path(cli_shim)
+    if mode == "symlink":
+        os.symlink(str(ctl_target), str(cli_shim))
+        cli_shim_record: dict[str, Any] = {
+            "path": str(cli_shim),
+            "mode": "symlink",
+            "target": str(ctl_target),
+            "sha256": None,
+        }
+    else:
+        shutil.copy2(ctl_target, cli_shim)
+        ensure_executable(cli_shim)
+        cli_shim_record = {
+            "path": str(cli_shim),
+            "mode": "copy",
+            "target": None,
+            "sha256": sha256_file(cli_shim),
+        }
+
+    # Install harness targets
+    target_records: list[dict[str, Any]] = []
+    # Preserve any previously installed targets not replaced in this run
+    replaced_paths = {str(p) for _, p in targets}
+    if existing_manifest:
+        for prev in existing_manifest.get("targets", []):
+            if prev["path"] not in replaced_paths:
+                target_records.append(prev)
+
+    for harness, target_path in targets:
+        mkdir_tracking(target_path.parent, created_dirs)
+        if target_path.exists() or target_path.is_symlink():
+            remove_path(target_path)
+        if mode == "symlink":
+            os.symlink(str(skill_target), str(target_path))
+            target_records.append(
+                {
+                    "harness": harness,
+                    "skill": SKILL_NAME,
+                    "path": str(target_path),
+                    "mode": "symlink",
+                    "target": str(skill_target),
+                    "files": {},
+                }
+            )
+        else:
+            file_hashes = copy_skill_tree(skill_target, target_path)
+            target_script = target_path / "scripts" / "initialize_expectations.py"
+            if target_script.exists():
+                ensure_executable(target_script)
+                file_hashes["scripts/initialize_expectations.py"] = sha256_file(target_script)
+            target_records.append(
+                {
+                    "harness": harness,
+                    "skill": SKILL_NAME,
+                    "path": str(target_path),
+                    "mode": "copy",
+                    "target": None,
+                    "files": file_hashes,
+                }
+            )
+
+    git_meta = detect_git_metadata(source_root)
+    manifest: dict[str, Any] = {
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "package": PACKAGE_NAME,
+        "version": version,
+        "installed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "mode": mode,
+        "editable": editable,
+        "source": {
+            "kind": "editable" if editable else "local",
+            "path": str(source_root),
+            "git_commit": git_meta["git_commit"],
+            "git_ref": git_meta["git_ref"],
+            "remote_url": git_meta["remote_url"],
+        },
+        "store_dir": str(store_dir),
+        "cli_shim": cli_shim_record,
+        "targets": target_records,
+        "created_dirs": created_dirs,
+    }
+    atomic_write_json(get_manifest_path(store_dir), manifest)
+
+    print(f"Installed {PACKAGE_NAME} {version} (mode={mode}, editable={editable})")
+    print(f"Store: {store_dir}")
+    print(f"CLI:   {cli_shim}")
+    for rec in target_records:
+        print(f"Target [{rec['harness']}]: {rec['path']}")
+    return 0
+
+
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    store_dir = get_store_dir()
+    manifest = load_manifest(store_dir)
+    if manifest is None:
+        print(f"{PACKAGE_NAME} is not installed (no manifest at {get_manifest_path(store_dir)}).")
+        return 0
+
+    # Phase 1: Verify ownership of every managed path before deleting anything
+    errors: list[str] = []
+    cli_shim_entry = manifest.get("cli_shim")
+    if cli_shim_entry:
+        status, err = check_entry_ownership(cli_shim_entry, is_dir=False)
+        if status == "modified" and err:
+            errors.append(f"CLI shim: {err}")
+
+    for entry in manifest.get("targets", []):
+        status, err = check_entry_ownership(entry, is_dir=True)
+        if status == "modified" and err:
+            errors.append(f"Target [{entry.get('harness', 'unknown')}]: {err}")
+
+    if errors and not args.force:
+        details = "\n  - ".join(errors)
+        raise ControllerError(
+            f"Refusing to remove modified path(s) (use --force to override):\n  - {details}"
+        )
+
+    created_dirs = list(manifest.get("created_dirs", []))
+    if args.dry_run:
+        print(f"[dry-run] Would uninstall {PACKAGE_NAME} {manifest.get('version', 'unknown')}")
+        for entry in manifest.get("targets", []):
+            print(f"[dry-run] Would remove target [{entry.get('harness')}]: {entry['path']}")
+        if cli_shim_entry:
+            print(f"[dry-run] Would remove CLI shim: {cli_shim_entry['path']}")
+        print(f"[dry-run] Would remove store: {store_dir}")
+        for d in sorted(created_dirs, key=lambda p: len(Path(p).parts), reverse=True):
+            print(f"[dry-run] Would prune if empty: {d}")
+        return 0
+
+    # Phase 2: Remove targets, CLI shim, canonical store, and empty created parent dirs
+    for entry in manifest.get("targets", []):
+        target_path = Path(entry["path"])
+        if target_path.exists() or target_path.is_symlink():
+            remove_path(target_path)
+
+    if cli_shim_entry:
+        shim_path = Path(cli_shim_entry["path"])
+        if shim_path.exists() or shim_path.is_symlink():
+            remove_path(shim_path)
+
+    if store_dir.exists() or store_dir.is_symlink():
+        remove_path(store_dir)
+
+    for raw_dir in sorted(created_dirs, key=lambda p: len(Path(p).parts), reverse=True):
+        dir_path = Path(raw_dir)
+        if dir_path.is_dir() and not dir_path.is_symlink():
+            try:
+                dir_path.rmdir()
+            except OSError:
+                # Directory is not empty (user or another tool placed files inside); leave it intact.
+                pass
+
+    print(f"Uninstalled {PACKAGE_NAME} {manifest.get('version', 'unknown')}.")
+    print(
+        "Note: Global prompt files (e.g., CLAUDE.md, AGENTS.md) and project "
+        "EXPECTATIONS.md files were not modified."
+    )
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    store_dir = get_store_dir()
+    manifest = load_manifest(store_dir)
+    if manifest is None:
+        if args.json:
+            print(json.dumps({"installed": False, "store_dir": str(store_dir)}, indent=2))
+        else:
+            print(f"Status: not installed (store: {store_dir})")
+        return 0
+
+    cli_shim_entry = manifest.get("cli_shim")
+    cli_status = None
+    cli_error = None
+    if cli_shim_entry:
+        cli_status, cli_error = check_entry_ownership(cli_shim_entry, is_dir=False)
+
+    target_statuses: list[dict[str, Any]] = []
+    for entry in manifest.get("targets", []):
+        status, err = check_entry_ownership(entry, is_dir=True)
+        target_statuses.append(
+            {
+                "harness": entry.get("harness"),
+                "path": entry.get("path"),
+                "mode": entry.get("mode"),
+                "status": status,
+                "detail": err,
+            }
+        )
+
+    if args.json:
+        report = {
+            "installed": True,
+            "version": manifest.get("version"),
+            "mode": manifest.get("mode"),
+            "editable": manifest.get("editable"),
+            "source": manifest.get("source"),
+            "store_dir": str(store_dir),
+            "cli_shim": {
+                "path": cli_shim_entry.get("path") if cli_shim_entry else None,
+                "mode": cli_shim_entry.get("mode") if cli_shim_entry else None,
+                "status": cli_status,
+                "detail": cli_error,
+            },
+            "targets": target_statuses,
+        }
+        print(json.dumps(report, indent=2))
+        return 0
+
+    source = manifest.get("source", {})
+    print(f"Status:   installed ({PACKAGE_NAME} {manifest.get('version', 'unknown')})")
+    print(f"Mode:     {manifest.get('mode')} (editable={manifest.get('editable')})")
+    print(f"Source:   {source.get('path')} (commit={source.get('git_commit') or 'uncommitted'})")
+    print(f"Store:    {store_dir}")
+    if cli_shim_entry:
+        suffix = f" ({cli_error})" if cli_error else ""
+        print(f"CLI shim: {cli_shim_entry['path']} [{cli_status}]{suffix}")
+    for item in target_statuses:
+        suffix = f" ({item['detail']})" if item["detail"] else ""
+        print(f"Target [{item['harness']}]: {item['path']} [{item['status']}]{suffix}")
+    return 0
+
+
+def locate_skill_script() -> Path:
+    """Locate initialize_expectations.py from the repo, store, or editable manifest."""
+    candidates: list[Path] = [
+        Path(__file__).resolve().parents[1] / "skills" / SKILL_NAME / "scripts" / "initialize_expectations.py",
+        get_store_dir() / "skills" / SKILL_NAME / "scripts" / "initialize_expectations.py",
+    ]
+    manifest = load_manifest(get_store_dir())
+    if manifest:
+        source_path = manifest.get("source", {}).get("path")
+        if source_path:
+            candidates.append(
+                Path(source_path) / "skills" / SKILL_NAME / "scripts" / "initialize_expectations.py"
+            )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    raise ControllerError(
+        "Unable to locate initialize_expectations.py. Install expectations or run from a valid checkout."
+    )
+
+
+def cmd_print_global_instruction(args: argparse.Namespace) -> int:
+    script = locate_skill_script()
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--print-global-instruction",
+            "--harness",
+            args.harness,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise ControllerError(proc.stderr.strip() or "Failed to print global instruction")
+    sys.stdout.write(proc.stdout)
+    return 0
+
+
+def self_validate_payload(source_root: Path) -> tuple[str, Path, Path]:
+    """Validate structure and basic execution of a staged source payload before install/swap."""
+    version, ctl_file, skill_dir = validate_source_root(source_root)
+    script = skill_dir / "scripts" / "initialize_expectations.py"
+
+    script_check = subprocess.run(
+        [sys.executable, str(script), "--print-global-instruction"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if script_check.returncode != 0 or "EXPECTATIONS.md files contain mandatory" not in script_check.stdout:
+        raise ControllerError(
+            f"Staged skill script failed self-validation: {script_check.stderr.strip() or 'unexpected output'}"
+        )
+
+    ctl_check = subprocess.run(
+        [sys.executable, str(ctl_file), "--help"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if ctl_check.returncode != 0:
+        raise ControllerError(
+            f"Staged expectations-ctl failed self-validation: {ctl_check.stderr.strip() or 'non-zero exit'}"
+        )
+    return version, ctl_file, skill_dir
+
+
+def stage_update_source(
+    source_meta: dict[str, Any],
+    requested_ref: str | None,
+    staging_parent: Path,
+) -> tuple[Path, dict[str, str | None], str | None]:
+    """Fetch or locate the candidate update source inside staging_parent."""
+    remote_url = source_meta.get("remote_url")
+    local_path_raw = source_meta.get("path")
+    local_path = Path(local_path_raw) if local_path_raw else None
+
+    git_source: str | None = None
+    if remote_url:
+        git_source = str(remote_url)
+    elif local_path and (local_path / ".git").exists():
+        git_source = str(local_path)
+
+    if git_source is not None:
+        cloned = staging_parent / "repo"
+        clone_proc = subprocess.run(
+            ["git", "clone", "--quiet", git_source, str(cloned)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if clone_proc.returncode != 0:
+            raise ControllerError(
+                f"Failed to fetch updates from {git_source}: {clone_proc.stderr.strip()}"
+            )
+
+        target_ref = requested_ref
+        if target_ref is None:
+            saved_ref = source_meta.get("git_ref")
+            if saved_ref and saved_ref != "HEAD":
+                target_ref = saved_ref
+
+        if target_ref:
+            checkout_proc = subprocess.run(
+                ["git", "-C", str(cloned), "checkout", "--quiet", target_ref],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if checkout_proc.returncode != 0:
+                raise ControllerError(
+                    f"Failed to checkout ref '{target_ref}' from {git_source}: {checkout_proc.stderr.strip()}"
+                )
+
+        git_meta = detect_git_metadata(cloned)
+        effective_ref = target_ref or git_meta["git_ref"]
+        git_meta["git_ref"] = effective_ref
+        git_meta["remote_url"] = remote_url or git_meta["remote_url"]
+        return cloned, git_meta, effective_ref
+
+    if requested_ref is not None:
+        raise ControllerError("--ref requires a Git-backed source repository.")
+    if local_path is None or not local_path.is_dir():
+        raise ControllerError(f"Configured source path does not exist: {local_path_raw}")
+
+    git_meta = detect_git_metadata(local_path)
+    return local_path, git_meta, git_meta["git_ref"]
+
+
+def populate_store_directory(
+    dest_store: Path,
+    source_root: Path,
+    src_ctl: Path,
+    src_skill_dir: Path,
+) -> None:
+    """Populate a canonical store directory with VERSION, bin/expectations-ctl, and skills."""
+    store_bin = dest_store / "bin"
+    store_skills = dest_store / "skills" / SKILL_NAME
+    store_bin.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source_root / "VERSION", dest_store / "VERSION")
+    shutil.copy2(src_ctl, store_bin / "expectations-ctl")
+    ensure_executable(store_bin / "expectations-ctl")
+    copy_skill_tree(src_skill_dir, store_skills)
+    store_script = store_skills / "scripts" / "initialize_expectations.py"
+    if store_script.exists():
+        ensure_executable(store_script)
+
+
+def atomic_swap_directory(new_dir: Path, live_dir: Path) -> None:
+    """Atomically swap live_dir with new_dir on the same filesystem, rolling back on failure."""
+    backup_dir = Path(
+        tempfile.mkdtemp(prefix=f".{live_dir.name}-backup-", dir=str(live_dir.parent))
+    )
+    backup_dir.rmdir()
+    moved_live = False
+    try:
+        if live_dir.exists() or live_dir.is_symlink():
+            os.rename(live_dir, backup_dir)
+            moved_live = True
+        os.rename(new_dir, live_dir)
+    except BaseException:
+        if moved_live and backup_dir.exists() and not live_dir.exists():
+            os.rename(backup_dir, live_dir)
+        raise
+    if moved_live and backup_dir.exists():
+        shutil.rmtree(backup_dir)
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    store_dir = get_store_dir()
+    manifest = load_manifest(store_dir)
+    if manifest is None:
+        raise ControllerError(
+            f"{PACKAGE_NAME} is not installed (no manifest at {get_manifest_path(store_dir)}). "
+            "Run 'expectations-ctl install' first."
+        )
+
+    editable = bool(manifest.get("editable"))
+    mode = manifest.get("mode", "symlink")
+    source_meta = dict(manifest.get("source", {}))
+    current_version = str(manifest.get("version", "unknown"))
+    current_commit = source_meta.get("git_commit")
+
+    if editable:
+        checkout_raw = source_meta.get("path")
+        checkout = Path(checkout_raw) if checkout_raw else None
+        if checkout is None or not checkout.is_dir():
+            raise ControllerError(f"Editable checkout does not exist: {checkout_raw}")
+        if args.ref:
+            raise ControllerError(
+                "Cannot switch --ref on an editable install; switch refs directly in your checkout."
+            )
+        new_version, src_ctl, src_skill_dir = self_validate_payload(checkout)
+        new_git_meta = detect_git_metadata(checkout)
+        if args.check or args.dry_run:
+            prefix = "[dry-run] " if args.dry_run else ""
+            print(
+                f"{prefix}Editable install tracks live checkout: {checkout} "
+                f"(version={new_version}, commit={new_git_meta['git_commit'] or 'uncommitted'})"
+            )
+            return 0
+        if mode == "symlink":
+            updated_manifest = dict(manifest)
+            updated_manifest["version"] = new_version
+            updated_manifest["installed_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            updated_manifest["source"] = {
+                **source_meta,
+                "git_commit": new_git_meta["git_commit"],
+                "git_ref": new_git_meta["git_ref"],
+                "remote_url": new_git_meta["remote_url"] or source_meta.get("remote_url"),
+            }
+            atomic_write_json(get_manifest_path(store_dir), updated_manifest)
+            print(
+                f"Editable symlink install is live at {checkout} "
+                f"(version={new_version}, commit={new_git_meta['git_commit'] or 'uncommitted'})."
+            )
+            return 0
+
+    with tempfile.TemporaryDirectory(prefix="expectations-update-") as tmp_root_str:
+        tmp_root = Path(tmp_root_str)
+        if editable:
+            candidate_root = Path(source_meta["path"])
+            new_git_meta = detect_git_metadata(candidate_root)
+            effective_ref = new_git_meta["git_ref"]
+        else:
+            candidate_root, new_git_meta, effective_ref = stage_update_source(
+                source_meta,
+                args.ref,
+                tmp_root,
+            )
+
+        new_version, src_ctl, src_skill_dir = self_validate_payload(candidate_root)
+        new_commit = new_git_meta.get("git_commit")
+
+        # Determine whether payload actually changed
+        if current_commit is not None and new_commit is not None:
+            up_to_date = (current_commit == new_commit and current_version == new_version)
+        else:
+            live_skill_dir = store_dir / "skills" / SKILL_NAME
+            same_skill = live_skill_dir.is_dir() and (
+                hash_directory(live_skill_dir) == hash_directory(src_skill_dir)
+            )
+            live_ctl = store_dir / "bin" / "expectations-ctl"
+            same_ctl = live_ctl.is_file() and (sha256_file(live_ctl) == sha256_file(src_ctl))
+            up_to_date = (current_version == new_version and same_skill and same_ctl)
+
+        if args.check:
+            print(f"Current: {PACKAGE_NAME} {current_version} (commit={current_commit or 'none'})")
+            print(f"Latest:  {PACKAGE_NAME} {new_version} (commit={new_commit or 'none'}, ref={effective_ref or 'local'})")
+            print("Status:  up to date" if up_to_date else "Status:  update available")
+            return 0
+
+        # Pre-flight ownership verification on CLI shim and all targets (fail closed)
+        conflicts: list[str] = []
+        cli_shim_entry = manifest.get("cli_shim")
+        if cli_shim_entry:
+            status, err = check_entry_ownership(cli_shim_entry, is_dir=False)
+            if status == "modified" and err and not args.force:
+                conflicts.append(f"CLI shim: {err}")
+
+        for entry in manifest.get("targets", []):
+            status, err = check_entry_ownership(entry, is_dir=True)
+            if status == "modified" and err and not args.force:
+                conflicts.append(f"Target [{entry.get('harness', 'unknown')}]: {err}")
+
+        if conflicts:
+            details = "\n  - ".join(conflicts)
+            raise ControllerError(
+                f"Refusing to update modified path(s) (use --force to override):\n  - {details}"
+            )
+
+        if args.dry_run:
+            print(
+                f"[dry-run] Would update {PACKAGE_NAME} {current_version} -> {new_version} "
+                f"(commit={current_commit or 'none'} -> {new_commit or 'none'}, mode={mode})"
+            )
+            for entry in manifest.get("targets", []):
+                action = "keep symlink" if entry.get("mode") == "symlink" else "re-sync copy"
+                print(f"[dry-run] Target [{entry.get('harness')}]: {entry['path']} ({action})")
+            return 0
+
+        # Build complete staged store on same filesystem and atomically swap
+        staged_store = Path(
+            tempfile.mkdtemp(prefix=".expectations-stage-", dir=str(store_dir.parent))
+        )
+        try:
+            populate_store_directory(staged_store, candidate_root, src_ctl, src_skill_dir)
+            # Write provisional manifest into staged store before swap
+            atomic_write_json(get_manifest_path(staged_store), manifest)
+            atomic_swap_directory(staged_store, store_dir)
+        except BaseException:
+            if staged_store.exists():
+                shutil.rmtree(staged_store)
+            raise
+
+        new_store_ctl = store_dir / "bin" / "expectations-ctl"
+        new_store_skill = store_dir / "skills" / SKILL_NAME
+
+        # Re-sync CLI shim
+        updated_cli_shim = dict(cli_shim_entry) if cli_shim_entry else None
+        if updated_cli_shim:
+            shim_path = Path(updated_cli_shim["path"])
+            if updated_cli_shim.get("mode") == "symlink":
+                if not shim_path.is_symlink() or os.readlink(shim_path) != str(new_store_ctl):
+                    if shim_path.exists() or shim_path.is_symlink():
+                        remove_path(shim_path)
+                    os.symlink(str(new_store_ctl), str(shim_path))
+                updated_cli_shim["target"] = str(new_store_ctl)
+                updated_cli_shim["sha256"] = None
+            else:
+                if shim_path.exists() or shim_path.is_symlink():
+                    remove_path(shim_path)
+                shutil.copy2(new_store_ctl, shim_path)
+                ensure_executable(shim_path)
+                updated_cli_shim["target"] = None
+                updated_cli_shim["sha256"] = sha256_file(shim_path)
+
+        # Re-sync harness targets
+        updated_targets: list[dict[str, Any]] = []
+        for entry in manifest.get("targets", []):
+            rec = dict(entry)
+            target_path = Path(rec["path"])
+            if rec.get("mode") == "symlink":
+                if not target_path.is_symlink() or os.readlink(target_path) != str(new_store_skill):
+                    if target_path.exists() or target_path.is_symlink():
+                        remove_path(target_path)
+                    os.symlink(str(new_store_skill), str(target_path))
+                rec["target"] = str(new_store_skill)
+                rec["files"] = {}
+            else:
+                if target_path.exists() or target_path.is_symlink():
+                    remove_path(target_path)
+                file_hashes = copy_skill_tree(new_store_skill, target_path)
+                target_script = target_path / "scripts" / "initialize_expectations.py"
+                if target_script.exists():
+                    ensure_executable(target_script)
+                    file_hashes["scripts/initialize_expectations.py"] = sha256_file(target_script)
+                rec["target"] = None
+                rec["files"] = file_hashes
+            updated_targets.append(rec)
+
+        updated_manifest = dict(manifest)
+        updated_manifest["version"] = new_version
+        updated_manifest["installed_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        updated_manifest["source"] = {
+            **source_meta,
+            "git_commit": new_commit,
+            "git_ref": effective_ref,
+            "remote_url": new_git_meta.get("remote_url") or source_meta.get("remote_url"),
+        }
+        updated_manifest["cli_shim"] = updated_cli_shim
+        updated_manifest["targets"] = updated_targets
+        atomic_write_json(get_manifest_path(store_dir), updated_manifest)
+
+        print(
+            f"Updated {PACKAGE_NAME} {current_version} -> {new_version} "
+            f"(commit={new_commit or 'none'}, mode={mode})"
+        )
+        return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="expectations-ctl",
+        description="Install, inspect, and uninstall the expectations skill across agent harnesses.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    install_parser = subparsers.add_parser(
+        "install",
+        help="Install expectations into detected or specified agent harnesses.",
+    )
+    install_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show planned actions without changing any files.",
+    )
+    install_parser.add_argument(
+        "--harnesses",
+        action="append",
+        help="Comma-separated harness names (claude,codex,cursor).",
+    )
+    install_parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Install into all known harnesses (claude, codex, cursor).",
+    )
+    install_parser.add_argument(
+        "--target",
+        action="append",
+        metavar="NAME=DIR",
+        help="Install into a custom harness skills directory (installs DIR/initialize-expectations).",
+    )
+    install_parser.add_argument(
+        "--mode",
+        choices=("symlink", "copy"),
+        default="symlink",
+        help="Install mode for harness targets and CLI shim (default: symlink).",
+    )
+    install_parser.add_argument(
+        "--editable",
+        metavar="REPO_PATH",
+        help="Install in editable mode pointing at a local repository checkout.",
+    )
+    install_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing unmanaged or user-modified targets.",
+    )
+    install_parser.set_defaults(func=cmd_install)
+
+    uninstall_parser = subparsers.add_parser(
+        "uninstall",
+        help="Verify ownership and remove all installer-created files and directories.",
+    )
+    uninstall_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Verify ownership and show what would be removed without making changes.",
+    )
+    uninstall_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Remove targets even if ownership verification detects user modifications.",
+    )
+    uninstall_parser.set_defaults(func=cmd_uninstall)
+
+    status_parser = subparsers.add_parser(
+        "status",
+        help="Show current installation state and target health.",
+    )
+    status_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output status as JSON.",
+    )
+    status_parser.set_defaults(func=cmd_status)
+
+    global_parser = subparsers.add_parser(
+        "print-global-instruction",
+        help="Print the opt-in global discovery instruction with optional harness placement hint.",
+    )
+    global_parser.add_argument(
+        "--harness",
+        choices=("claude", "codex", "cursor", "generic"),
+        default="generic",
+        help="Target harness placement hint (default: generic).",
+    )
+    global_parser.set_defaults(func=cmd_print_global_instruction)
+
+    update_parser = subparsers.add_parser(
+        "update",
+        help="Check for or apply updates to the installed expectations store and harness targets.",
+    )
+    update_parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Report current vs. latest version without modifying any files.",
+    )
+    update_parser.add_argument(
+        "--ref",
+        help="Update to a specific Git tag, branch, or commit.",
+    )
+    update_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate and show planned update actions without changing any files.",
+    )
+    update_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite user-modified copy-mode targets or repointed symlinks.",
+    )
+    update_parser.set_defaults(func=cmd_update)
+
+    return parser
+
+
+def main(arguments: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(arguments)
+    try:
+        return args.func(args)
+    except (ControllerError, OSError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
