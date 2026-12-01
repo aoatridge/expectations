@@ -555,7 +555,7 @@ class InitializeExpectationsTests(unittest.TestCase):
         self.assertIn("Never modify global instructions automatically.", skill_text)
         self.assertIn("Per-session manual trigger", skill_text)
         self.assertIn("One-time manual global setup", skill_text)
-        self.assertIn("expectations-ctl print-global-instruction", skill_text)
+        self.assertNotIn("expectations-ctl print-global-instruction", skill_text)
         self.assertIn("resolve", skill_text)
 
 

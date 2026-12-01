@@ -89,12 +89,6 @@ Global discovery is **strictly opt-in** and is never injected automatically duri
    python3 <skill-directory>/scripts/initialize_expectations.py --print-global-instruction --harness <claude|codex|cursor|generic>
    ```
 
-   Or via the controller CLI:
-
-   ```bash
-   expectations-ctl print-global-instruction --harness <claude|codex|cursor|generic>
-   ```
-
    Reproduce the complete `Required global instruction` block verbatim along with its harness placement hint (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, Cursor User Rules, or main system prompt). This mode only prints the prompt; it does not create or change any `EXPECTATIONS.md` or global prompt file.
 
 ## Fail-Closed Contract

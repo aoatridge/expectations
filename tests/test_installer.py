@@ -1,14 +1,19 @@
 """End-to-end tests for bin/expectations-ctl and install.sh in isolated homes."""
 
+import fcntl
 import functools
 import http.server
 import json
 import os
+import pty
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -49,39 +54,311 @@ class InstallerTests(unittest.TestCase):
             env.pop("XDG_DATA_HOME", None)
         return root, home, env
 
-    def run_ctl(self, args: list[str], env: dict[str, str]):
+    def run_ctl(self, args: list[str], env: dict[str, str], input_text: str | None = None):
         return subprocess.run(
             [sys.executable, str(CTL_PATH), *args],
             env=env,
+            input=input_text,
             check=False,
             capture_output=True,
             text=True,
         )
 
-    def test_auto_detection_symlink_and_zero_residue_uninstall(self):
+    def run_ctl_at(
+        self,
+        ctl_path: Path,
+        args: list[str],
+        env: dict[str, str],
+        input_text: str | None = None,
+    ):
+        return subprocess.run(
+            [sys.executable, str(ctl_path), *args],
+            env=env,
+            input=input_text,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+
+    def run_in_pty(
+        self,
+        cmd: list[str],
+        env: dict[str, str],
+        cwd: Path,
+        responses: list[tuple[str, str]],
+        timeout: float = 15.0,
+    ) -> tuple[int, str]:
+        """Run a command attached to a real controlling PTY (/dev/tty) and drive prompts."""
+        master_fd, slave_fd = pty.openpty()
+
+        def _preexec() -> None:
+            os.setsid()
+            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            preexec_fn=_preexec,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+
+        output_chunks: list[str] = []
+        resp_index = 0
+        search_offset = 0
+        deadline = time.monotonic() + timeout
+
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    proc.kill()
+                    raise TimeoutError(
+                        f"Timed out waiting for PTY command; output so far:\n{''.join(output_chunks)}"
+                    )
+                ready, _, _ = select.select([master_fd], [], [], min(0.1, remaining))
+                if ready:
+                    try:
+                        data = os.read(master_fd, 4096)
+                    except OSError:
+                        data = b""
+                    if not data:
+                        break
+                    output_chunks.append(data.decode("utf-8", errors="replace"))
+                    full_out = "".join(output_chunks)
+                    while resp_index < len(responses):
+                        needle, reply = responses[resp_index]
+                        pos = full_out.find(needle, search_offset)
+                        if pos == -1:
+                            break
+                        os.write(master_fd, (reply + "\n").encode("utf-8"))
+                        search_offset = pos + len(needle)
+                        resp_index += 1
+                elif proc.poll() is not None:
+                    break
+            rc = proc.wait(timeout=5)
+        finally:
+            os.close(master_fd)
+
+        return rc, "".join(output_chunks)
+
+    # --- CLI surface tests ---
+
+    def test_cli_exposes_only_lifecycle_subcommands_and_no_path_flags(self):
+        _, _, env = self.make_sandbox()
+        help_proc = self.run_ctl(["--help"], env)
+        self.assertEqual(help_proc.returncode, 0, help_proc.stderr)
+        self.assertIn("{install,uninstall,status,update}", help_proc.stdout)
+
+        # Removed subcommands must be rejected
+        for removed in (
+            "print-global-instruction",
+            "initialize",
+            "resolve",
+            "validate",
+            "remove",
+            "list",
+        ):
+            with self.subTest(subcommand=removed):
+                proc = self.run_ctl([removed], env)
+                self.assertNotEqual(proc.returncode, 0)
+
+        # Removed path flags on install must be rejected
+        for removed_flag in (
+            ["install", "--harnesses", "claude"],
+            ["install", "--all"],
+            ["install", "--target", "custom=/tmp/x"],
+        ):
+            with self.subTest(args=removed_flag):
+                proc = self.run_ctl(removed_flag, env)
+                self.assertNotEqual(proc.returncode, 0)
+
+    # --- Interactive prompt flow tests ---
+
+    def test_interactive_accept_detected_defaults_and_zero_residue_uninstall(self):
         _, home, env = self.make_sandbox()
-        # Only ~/.claude and ~/.codex exist; ~/.cursor does not.
         (home / ".claude").mkdir()
         (home / ".claude" / "CLAUDE.md").write_text("# user claude prompt\n", encoding="utf-8")
         (home / ".codex").mkdir()
         (home / ".codex" / "AGENTS.md").write_text("# user codex prompt\n", encoding="utf-8")
-
         before = snapshot_tree(home)
 
-        install = self.run_ctl(["install"], env)
+        # Press Enter for every prompt:
+        # Claude? [Y/n] -> "" (yes), folder -> "" (default), another? -> "" (done)
+        # Codex? [Y/n] -> "" (yes), folder -> "" (default), another? -> "" (done)
+        # Cursor? [y/N] -> "" (no)
+        # Custom tool? -> "" (done)
+        # Mode -> "" (symlink)
+        # Proceed? [Y/n] -> "" (yes)
+        answers = "\n" * 10
+        install = self.run_ctl(["install"], env, input_text=answers)
         self.assertEqual(install.returncode, 0, install.stderr)
+        self.assertIn("Install summary:", install.stdout)
 
-        # Auto-detected harnesses installed; cursor not touched
         claude_target = home / ".claude" / "skills" / "initialize-expectations"
         codex_target = home / ".codex" / "skills" / "initialize-expectations"
-        cursor_home = home / ".cursor"
         self.assertTrue(claude_target.is_symlink())
         self.assertTrue(codex_target.is_symlink())
-        self.assertFalse(cursor_home.exists())
+        self.assertFalse((home / ".cursor").exists())
+
+        # Global prompt files untouched and never auto-injected
+        self.assertNotIn("EXPECTATIONS.md files contain mandatory", install.stdout)
+        self.assertEqual((home / ".claude" / "CLAUDE.md").read_text(encoding="utf-8"), "# user claude prompt\n")
+        self.assertEqual((home / ".codex" / "AGENTS.md").read_text(encoding="utf-8"), "# user codex prompt\n")
+
+        uninstall = self.run_ctl(["uninstall"], env)
+        self.assertEqual(uninstall.returncode, 0, uninstall.stderr)
+        self.assertEqual(snapshot_tree(home), before)
+
+    def test_interactive_two_codex_folders_work_and_personal_plus_zero_residue_uninstall(self):
+        _, home, env = self.make_sandbox()
+        # Simulate Alex's real setup: ~/.codex (work) + ~/.codex-personal (personal) + ~/.claude
+        (home / ".claude").mkdir()
+        (home / ".codex").mkdir()
+        (home / ".codex" / "AGENTS.md").write_text("# work codex\n", encoding="utf-8")
+        (home / ".codex-personal").mkdir()
+        (home / ".codex-personal" / "AGENTS.md").write_text("# personal codex\n", encoding="utf-8")
+        before = snapshot_tree(home)
+
+        answers = "\n".join(
+            [
+                "y",                  # Claude Code? yes
+                "",                   # default ~/.claude
+                "",                   # another Claude folder? done
+                "y",                  # Codex? yes
+                "",                   # default ~/.codex (work)
+                "~/.codex-personal",  # add second Codex folder (personal)
+                "",                   # another Codex folder? done
+                "n",                  # Cursor? no
+                "",                   # another custom tool folder? done
+                "1",                  # symlink mode
+                "y",                  # proceed
+            ]
+        ) + "\n"
+        install = self.run_ctl(["install"], env, input_text=answers)
+        self.assertEqual(install.returncode, 0, install.stderr)
+
+        claude_skill = home / ".claude" / "skills" / "initialize-expectations"
+        codex_work = home / ".codex" / "skills" / "initialize-expectations"
+        codex_personal = home / ".codex-personal" / "skills" / "initialize-expectations"
+
+        for target in (claude_skill, codex_work, codex_personal):
+            self.assertTrue(target.is_symlink(), f"Missing symlink at {target}")
+            self.assertTrue((target / "SKILL.md").is_file())
+
+        # Verify manifest & status track all three targets including both Codex locations
+        status = self.run_ctl(["status", "--json"], env)
+        self.assertEqual(status.returncode, 0, status.stderr)
+        data = json.loads(status.stdout)
+        self.assertTrue(data["installed"])
+        target_paths = {t["path"] for t in data["targets"]}
+        self.assertEqual(
+            target_paths,
+            {str(claude_skill), str(codex_work), str(codex_personal)},
+        )
+        self.assertEqual([t["harness"] for t in data["targets"]].count("codex"), 2)
+        self.assertTrue(all(t["status"] == "ok" for t in data["targets"]))
+
+        # Both AGENTS.md files completely untouched
+        self.assertEqual((home / ".codex" / "AGENTS.md").read_text(encoding="utf-8"), "# work codex\n")
+        self.assertEqual(
+            (home / ".codex-personal" / "AGENTS.md").read_text(encoding="utf-8"),
+            "# personal codex\n",
+        )
+
+        # Zero-residue uninstall removes all three targets cleanly
+        uninstall = self.run_ctl(["uninstall"], env)
+        self.assertEqual(uninstall.returncode, 0, uninstall.stderr)
+        self.assertEqual(snapshot_tree(home), before)
+        self.assertEqual((home / ".codex" / "AGENTS.md").read_text(encoding="utf-8"), "# work codex\n")
+        self.assertEqual(
+            (home / ".codex-personal" / "AGENTS.md").read_text(encoding="utf-8"),
+            "# personal codex\n",
+        )
+
+    def test_interactive_custom_paths_comma_separated_and_extra_custom_tool(self):
+        root, home, env = self.make_sandbox()
+        custom_claude = root / "my-claude"
+        custom_cursor_skills = root / "my-cursor" / "skills"
+        custom_agent = root / "my-custom-agent"
+        before_home = snapshot_tree(home)
+
+        answers = "\n".join(
+            [
+                "y",                                      # Claude Code? yes
+                str(custom_claude),                       # custom Claude path
+                "",                                       # another Claude? done
+                "y",                                      # Codex? yes
+                "~/.codex-work, ~/.codex-personal/skills",  # comma-separated two Codex paths
+                "n",                                      # another Codex? n also finishes cleanly
+                "y",                                      # Cursor? yes
+                str(custom_cursor_skills),                # path already ending in /skills
+                "",                                       # another Cursor? done
+                str(custom_agent),                        # extra custom tool folder
+                "",                                       # another custom tool? done
+                "copy",                                   # copy mode
+                "y",                                      # proceed
+            ]
+        ) + "\n"
+
+        install = self.run_ctl(["install"], env, input_text=answers)
+        self.assertEqual(install.returncode, 0, install.stderr)
+
+        expected_targets = [
+            custom_claude / "skills" / "initialize-expectations",
+            home / ".codex-work" / "skills" / "initialize-expectations",
+            home / ".codex-personal" / "skills" / "initialize-expectations",
+            custom_cursor_skills / "initialize-expectations",
+            custom_agent / "skills" / "initialize-expectations",
+        ]
+        for target in expected_targets:
+            self.assertTrue(target.is_dir(), f"Missing copied dir {target}")
+            self.assertFalse(target.is_symlink())
+            self.assertTrue((target / "SKILL.md").is_file())
+
+        # Uninstall removes every custom target and all installer-created dirs
+        uninstall = self.run_ctl(["uninstall"], env)
+        self.assertEqual(uninstall.returncode, 0, uninstall.stderr)
+        self.assertEqual(snapshot_tree(home), before_home)
+        for created_root in (custom_claude, root / "my-cursor", custom_agent):
+            self.assertFalse(created_root.exists(), f"Leftover directory {created_root}")
+
+    def test_interactive_cancel_makes_no_changes(self):
+        _, home, env = self.make_sandbox()
+        (home / ".claude").mkdir()
+        before = snapshot_tree(home)
+
+        answers = "\n".join(["y", "", "", "n", "n", "", "1", "n"]) + "\n"
+        proc = self.run_ctl(["install"], env, input_text=answers)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Installation cancelled", proc.stdout)
+        self.assertEqual(snapshot_tree(home), before)
+
+    # --- Non-interactive / --yes & ownership tests ---
+
+    def test_auto_detection_symlink_and_zero_residue_uninstall(self):
+        _, home, env = self.make_sandbox()
+        (home / ".claude").mkdir()
+        (home / ".claude" / "CLAUDE.md").write_text("# user claude prompt\n", encoding="utf-8")
+        (home / ".codex").mkdir()
+        (home / ".codex" / "AGENTS.md").write_text("# user codex prompt\n", encoding="utf-8")
+        before = snapshot_tree(home)
+
+        install = self.run_ctl(["install", "--yes"], env)
+        self.assertEqual(install.returncode, 0, install.stderr)
+
+        claude_target = home / ".claude" / "skills" / "initialize-expectations"
+        codex_target = home / ".codex" / "skills" / "initialize-expectations"
+        self.assertTrue(claude_target.is_symlink())
+        self.assertTrue(codex_target.is_symlink())
+        self.assertFalse((home / ".cursor").exists())
         self.assertTrue((claude_target / "SKILL.md").is_file())
         self.assertTrue((codex_target / "agents" / "openai.yaml").is_file())
 
-        # Canonical store and CLI shim exist and work
         store = home / ".local" / "share" / "expectations"
         manifest_path = store / "manifest.json"
         shim = home / ".local" / "bin" / "expectations-ctl"
@@ -94,7 +371,6 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(manifest["editable"])
         self.assertEqual(manifest["source"]["path"], str(REPO_ROOT))
 
-        # Status via installed CLI shim reports ok
         status = subprocess.run(
             [str(shim), "status", "--json"],
             env=env,
@@ -109,24 +385,18 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual({t["harness"] for t in status_data["targets"]}, {"claude", "codex"})
         self.assertTrue(all(t["status"] == "ok" for t in status_data["targets"]))
 
-        # Global prompt files untouched
         self.assertEqual((home / ".claude" / "CLAUDE.md").read_text(encoding="utf-8"), "# user claude prompt\n")
         self.assertEqual((home / ".codex" / "AGENTS.md").read_text(encoding="utf-8"), "# user codex prompt\n")
 
-        # Zero-residue uninstall
         uninstall = self.run_ctl(["uninstall"], env)
         self.assertEqual(uninstall.returncode, 0, uninstall.stderr)
-
-        after = snapshot_tree(home)
-        self.assertEqual(after, before)
-        self.assertEqual((home / ".claude" / "CLAUDE.md").read_text(encoding="utf-8"), "# user claude prompt\n")
-        self.assertEqual((home / ".codex" / "AGENTS.md").read_text(encoding="utf-8"), "# user codex prompt\n")
+        self.assertEqual(snapshot_tree(home), before)
 
     def test_auto_detection_fails_cleanly_when_no_harnesses_exist(self):
         _, home, env = self.make_sandbox()
         before = snapshot_tree(home)
 
-        install = self.run_ctl(["install"], env)
+        install = self.run_ctl(["install", "--yes"], env)
         self.assertEqual(install.returncode, 2)
         self.assertIn("No supported harness directories detected", install.stderr)
         self.assertEqual(snapshot_tree(home), before)
@@ -136,13 +406,12 @@ class InstallerTests(unittest.TestCase):
         (home / ".claude").mkdir()
         before_install = snapshot_tree(home)
 
-        dry_install = self.run_ctl(["install", "--dry-run"], env)
+        dry_install = self.run_ctl(["install", "--yes", "--dry-run"], env)
         self.assertEqual(dry_install.returncode, 0, dry_install.stderr)
         self.assertIn("[dry-run]", dry_install.stdout)
         self.assertEqual(snapshot_tree(home), before_install)
 
-        # Real install, then dry-run uninstall
-        real_install = self.run_ctl(["install"], env)
+        real_install = self.run_ctl(["install", "--yes"], env)
         self.assertEqual(real_install.returncode, 0, real_install.stderr)
         after_install = snapshot_tree(home)
 
@@ -158,7 +427,7 @@ class InstallerTests(unittest.TestCase):
         xdg_dir = root / "xdg_data"
         before_xdg = snapshot_tree(xdg_dir)
 
-        install = self.run_ctl(["install", "--mode", "copy", "--harnesses", "claude"], env)
+        install = self.run_ctl(["install", "--yes", "--mode", "copy"], env)
         self.assertEqual(install.returncode, 0, install.stderr)
 
         target = home / ".claude" / "skills" / "initialize-expectations"
@@ -171,7 +440,6 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("SKILL.md", manifest["targets"][0]["files"])
         self.assertIsNotNone(manifest["cli_shim"]["sha256"])
 
-        # User modifies a copied file -> uninstall MUST fail closed without --force
         skill_md = target / "SKILL.md"
         skill_md.write_text(skill_md.read_text(encoding="utf-8") + "\n<!-- user edit -->\n", encoding="utf-8")
 
@@ -181,7 +449,6 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue(target.exists())
         self.assertTrue(manifest_path.exists())
 
-        # With --force, uninstall succeeds and leaves zero residue
         forced = self.run_ctl(["uninstall", "--force"], env)
         self.assertEqual(forced.returncode, 0, forced.stderr)
         self.assertEqual(snapshot_tree(home), before_home)
@@ -193,7 +460,7 @@ class InstallerTests(unittest.TestCase):
         decoy = root / "decoy_skill"
         decoy.mkdir()
 
-        install = self.run_ctl(["install", "--harnesses", "claude"], env)
+        install = self.run_ctl(["install", "--yes"], env)
         self.assertEqual(install.returncode, 0, install.stderr)
 
         target = home / ".claude" / "skills" / "initialize-expectations"
@@ -211,25 +478,29 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(target.exists() or target.is_symlink())
         self.assertTrue(decoy.is_dir())
 
-    def test_editable_all_and_custom_target_zero_residue(self):
+    def test_editable_interactive_all_and_custom_target_zero_residue(self):
         root, home, env = self.make_sandbox()
         custom_skills = root / "custom_harness" / "skills"
         before_home = snapshot_tree(home)
 
-        install = self.run_ctl(
+        answers = "\n".join(
             [
-                "install",
-                "--all",
-                "--target",
-                f"grok-bot={custom_skills}",
-                "--editable",
-                str(REPO_ROOT),
-            ],
+                "y", "", "",            # Claude default
+                "y", "", "",            # Codex default
+                "y", "", "",            # Cursor default
+                str(custom_skills), "",  # custom harness
+                "1",                    # symlink mode
+                "y",                    # proceed
+            ]
+        ) + "\n"
+
+        install = self.run_ctl(
+            ["install", "--editable", str(REPO_ROOT)],
             env,
+            input_text=answers,
         )
         self.assertEqual(install.returncode, 0, install.stderr)
 
-        # All 3 known harnesses + custom target point directly to REPO_ROOT
         expected_skill = str(REPO_ROOT / "skills" / "initialize-expectations")
         for sub in (".claude", ".codex", ".cursor"):
             link = home / sub / "skills" / "initialize-expectations"
@@ -243,7 +514,6 @@ class InstallerTests(unittest.TestCase):
         shim = home / ".local" / "bin" / "expectations-ctl"
         self.assertEqual(os.readlink(shim), str(REPO_ROOT / "bin" / "expectations-ctl"))
 
-        # Uninstall cleans up everything including installer-created harness dirs & custom dir
         uninstall = self.run_ctl(["uninstall"], env)
         self.assertEqual(uninstall.returncode, 0, uninstall.stderr)
         self.assertEqual(snapshot_tree(home), before_home)
@@ -255,7 +525,7 @@ class InstallerTests(unittest.TestCase):
         before = snapshot_tree(home)
 
         proc = subprocess.run(
-            ["sh", str(INSTALL_SH_PATH), "--mode", "copy"],
+            ["sh", str(INSTALL_SH_PATH), "--yes", "--mode", "copy"],
             env=env,
             check=False,
             capture_output=True,
@@ -268,46 +538,8 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(uninstall.returncode, 0, uninstall.stderr)
         self.assertEqual(snapshot_tree(home), before)
 
-    def test_print_global_instruction_via_ctl_and_never_auto_injected(self):
-        _, home, env = self.make_sandbox()
-        (home / ".claude").mkdir()
-        (home / ".codex").mkdir()
-        claude_md = home / ".claude" / "CLAUDE.md"
-        codex_md = home / ".codex" / "AGENTS.md"
-        claude_md.write_text("# existing claude\n", encoding="utf-8")
-        codex_md.write_text("# existing codex\n", encoding="utf-8")
-
-        # Install in copy mode so the installed shim itself is tested too
-        install = self.run_ctl(["install", "--mode", "copy"], env)
-        self.assertEqual(install.returncode, 0, install.stderr)
-        self.assertNotIn("EXPECTATIONS.md files contain mandatory", install.stdout)
-
-        shim = home / ".local" / "bin" / "expectations-ctl"
-        for harness, expected_hint in (
-            ("claude", "~/.claude/CLAUDE.md"),
-            ("codex", "~/.codex/AGENTS.md"),
-            ("cursor", "Cursor User Rules"),
-            ("generic", "main system prompt"),
-        ):
-            with self.subTest(harness=harness):
-                proc = subprocess.run(
-                    [str(shim), "print-global-instruction", "--harness", harness],
-                    env=env,
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertIn("EXPECTATIONS.md files contain mandatory", proc.stdout)
-                self.assertIn(expected_hint, proc.stdout)
-
-        # Global prompt files must remain completely untouched
-        self.assertEqual(claude_md.read_text(encoding="utf-8"), "# existing claude\n")
-        self.assertEqual(codex_md.read_text(encoding="utf-8"), "# existing codex\n")
-
     def test_incremental_harnesses_unmanaged_conflict_and_sibling_preservation(self):
         _, home, env = self.make_sandbox()
-        # Pre-populate user files in ~/.local/bin and ~/.claude/skills
         user_bin = home / ".local" / "bin"
         user_bin.mkdir(parents=True)
         other_tool = user_bin / "other-tool"
@@ -319,26 +551,27 @@ class InstallerTests(unittest.TestCase):
         other_skill.mkdir()
         (other_skill / "SKILL.md").write_text("# other\n", encoding="utf-8")
 
-        # Unmanaged pre-existing target blocks install without --force
         unmanaged = home / ".codex" / "skills" / "initialize-expectations"
         unmanaged.mkdir(parents=True)
         (unmanaged / "notes.txt").write_text("mine\n", encoding="utf-8")
 
-        blocked = self.run_ctl(["install", "--harnesses", "codex"], env)
+        # Attempting to install codex interactively without --force fails closed
+        codex_only = "\n".join(["n", "y", "", "", "n", "", "1", "y"]) + "\n"
+        blocked = self.run_ctl(["install"], env, input_text=codex_only)
         self.assertEqual(blocked.returncode, 2)
         self.assertIn("unmanaged", blocked.stderr)
         self.assertTrue((unmanaged / "notes.txt").is_file())
 
         # Install claude first, then add codex with --force
-        self.assertEqual(self.run_ctl(["install", "--harnesses", "claude"], env).returncode, 0)
-        self.assertEqual(self.run_ctl(["install", "--harnesses", "codex", "--force"], env).returncode, 0)
+        claude_only = "\n".join(["y", "", "", "n", "n", "", "1", "y"]) + "\n"
+        self.assertEqual(self.run_ctl(["install"], env, input_text=claude_only).returncode, 0)
+        self.assertEqual(self.run_ctl(["install", "--force"], env, input_text=codex_only).returncode, 0)
 
         status = self.run_ctl(["status", "--json"], env)
         self.assertEqual(status.returncode, 0, status.stderr)
         data = json.loads(status.stdout)
         self.assertEqual({t["harness"] for t in data["targets"]}, {"claude", "codex"})
 
-        # Uninstall removes both targets but preserves user's sibling files & dirs
         self.assertEqual(self.run_ctl(["uninstall"], env).returncode, 0)
         self.assertTrue(other_tool.is_file())
         self.assertTrue((other_skill / "SKILL.md").is_file())
@@ -347,22 +580,19 @@ class InstallerTests(unittest.TestCase):
 
     def test_copy_mode_ignores_pycache_and_status_handles_uninstalled_and_corrupt_manifest(self):
         _, home, env = self.make_sandbox()
-        # Status & uninstall when not installed
         not_installed = self.run_ctl(["status", "--json"], env)
         self.assertEqual(not_installed.returncode, 0)
         self.assertFalse(json.loads(not_installed.stdout)["installed"])
         noop_uninstall = self.run_ctl(["uninstall"], env)
         self.assertEqual(noop_uninstall.returncode, 0)
 
-        # Install in copy mode and create transient __pycache__
         (home / ".claude").mkdir()
         before = snapshot_tree(home)
-        self.assertEqual(self.run_ctl(["install", "--mode", "copy"], env).returncode, 0)
+        self.assertEqual(self.run_ctl(["install", "--yes", "--mode", "copy"], env).returncode, 0)
         pycache = home / ".claude" / "skills" / "initialize-expectations" / "scripts" / "__pycache__"
         pycache.mkdir()
         (pycache / "initialize_expectations.cpython-312.pyc").write_bytes(b"bytecode")
 
-        # Status and uninstall should still treat target as clean ("ok")
         status = self.run_ctl(["status", "--json"], env)
         self.assertEqual(status.returncode, 0)
         self.assertEqual(json.loads(status.stdout)["targets"][0]["status"], "ok")
@@ -371,7 +601,6 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(uninstall.returncode, 0, uninstall.stderr)
         self.assertEqual(snapshot_tree(home), before)
 
-        # Corrupt manifest fails closed
         manifest_path = home / ".local" / "share" / "expectations" / "manifest.json"
         manifest_path.parent.mkdir(parents=True)
         manifest_path.write_text("{not valid json", encoding="utf-8")
@@ -379,7 +608,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(corrupt.returncode, 2)
         self.assertIn("Failed to read manifest", corrupt.stderr)
 
-    # --- Phase 5: Update mechanism integration tests ---
+    # --- Update mechanism integration tests ---
 
     def make_git_source_pair(self, root: Path) -> tuple[Path, Path]:
         """Create a bare origin repo and a working clone seeded with the current toolkit."""
@@ -401,15 +630,6 @@ class InstallerTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(work), "push", "--quiet", "-u", "origin", "main"], check=True)
         return bare, work
 
-    def run_ctl_at(self, ctl_path: Path, args: list[str], env: dict[str, str]):
-        return subprocess.run(
-            [sys.executable, str(ctl_path), *args],
-            env=env,
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-
     def test_update_symlink_check_dry_run_apply_and_zero_residue_uninstall(self):
         root, home, env = self.make_sandbox()
         _, work = self.make_git_source_pair(root)
@@ -419,11 +639,10 @@ class InstallerTests(unittest.TestCase):
         before = snapshot_tree(home)
 
         work_ctl = work / "bin" / "expectations-ctl"
-        install = self.run_ctl_at(work_ctl, ["install"], env)
+        install = self.run_ctl_at(work_ctl, ["install", "--yes"], env)
         self.assertEqual(install.returncode, 0, install.stderr)
 
         shim = home / ".local" / "bin" / "expectations-ctl"
-        # Push a new version 0.2.0 to origin
         (work / "VERSION").write_text("0.2.0\n", encoding="utf-8")
         skill_md = work / "skills" / "initialize-expectations" / "SKILL.md"
         skill_md.write_text(skill_md.read_text(encoding="utf-8") + "\n<!-- v0.2.0 -->\n", encoding="utf-8")
@@ -431,7 +650,6 @@ class InstallerTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(work), "commit", "--quiet", "-m", "Release 0.2.0"], check=True)
         subprocess.run(["git", "-C", str(work), "push", "--quiet", "origin", "main"], check=True)
 
-        # --check reports update available without mutating files
         check = self.run_ctl_at(shim, ["update", "--check"], env)
         self.assertEqual(check.returncode, 0, check.stderr)
         self.assertIn("0.1.0", check.stdout)
@@ -440,28 +658,23 @@ class InstallerTests(unittest.TestCase):
         target_skill = home / ".claude" / "skills" / "initialize-expectations" / "SKILL.md"
         self.assertNotIn("<!-- v0.2.0 -->", target_skill.read_text(encoding="utf-8"))
 
-        # --dry-run reports plan without mutating files
         dry = self.run_ctl_at(shim, ["update", "--dry-run"], env)
         self.assertEqual(dry.returncode, 0, dry.stderr)
         self.assertIn("[dry-run] Would update expectations 0.1.0 -> 0.2.0", dry.stdout)
         self.assertNotIn("<!-- v0.2.0 -->", target_skill.read_text(encoding="utf-8"))
 
-        # Real update swaps canonical store; symlink target serves new content immediately
         upd = self.run_ctl_at(shim, ["update"], env)
         self.assertEqual(upd.returncode, 0, upd.stderr)
         self.assertIn("Updated expectations 0.1.0 -> 0.2.0", upd.stdout)
         self.assertNotIn("EXPECTATIONS.md files contain mandatory", upd.stdout)
         self.assertIn("<!-- v0.2.0 -->", target_skill.read_text(encoding="utf-8"))
 
-        # Second --check reports up to date
         check2 = self.run_ctl_at(shim, ["update", "--check"], env)
         self.assertEqual(check2.returncode, 0, check2.stderr)
         self.assertIn("up to date", check2.stdout)
 
-        # Global prompt file untouched
         self.assertEqual(claude_md.read_text(encoding="utf-8"), "# user prompt\n")
 
-        # Post-update uninstall leaves zero residue
         uninstall = self.run_ctl_at(shim, ["uninstall"], env)
         self.assertEqual(uninstall.returncode, 0, uninstall.stderr)
         self.assertEqual(snapshot_tree(home), before)
@@ -472,10 +685,9 @@ class InstallerTests(unittest.TestCase):
         (home / ".codex").mkdir()
 
         work_ctl = work / "bin" / "expectations-ctl"
-        self.assertEqual(self.run_ctl_at(work_ctl, ["install"], env).returncode, 0)
+        self.assertEqual(self.run_ctl_at(work_ctl, ["install", "--yes"], env).returncode, 0)
         shim = home / ".local" / "bin" / "expectations-ctl"
 
-        # Create a tagged release v0.3.0 on a separate branch
         subprocess.run(["git", "-C", str(work), "checkout", "-q", "-b", "release-0.3"], check=True)
         (work / "VERSION").write_text("0.3.0\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(work), "add", "VERSION"], check=True)
@@ -498,10 +710,9 @@ class InstallerTests(unittest.TestCase):
         before = snapshot_tree(home)
 
         work_ctl = work / "bin" / "expectations-ctl"
-        self.assertEqual(self.run_ctl_at(work_ctl, ["install", "--mode", "copy"], env).returncode, 0)
+        self.assertEqual(self.run_ctl_at(work_ctl, ["install", "--yes", "--mode", "copy"], env).returncode, 0)
         shim = home / ".local" / "bin" / "expectations-ctl"
 
-        # Push 0.2.0 to origin
         (work / "VERSION").write_text("0.2.0\n", encoding="utf-8")
         skill_md = work / "skills" / "initialize-expectations" / "SKILL.md"
         skill_md.write_text(skill_md.read_text(encoding="utf-8") + "\n<!-- copy v0.2.0 -->\n", encoding="utf-8")
@@ -509,7 +720,6 @@ class InstallerTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(work), "commit", "--quiet", "-m", "Release 0.2.0"], check=True)
         subprocess.run(["git", "-C", str(work), "push", "--quiet", "origin", "main"], check=True)
 
-        # User edits copied SKILL.md -> update must refuse without --force
         copied_skill = home / ".claude" / "skills" / "initialize-expectations" / "SKILL.md"
         copied_skill.write_text(copied_skill.read_text(encoding="utf-8") + "\n<!-- local edit -->\n", encoding="utf-8")
 
@@ -518,13 +728,11 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("SKILL.md", refused.stderr)
         self.assertIn("<!-- local edit -->", copied_skill.read_text(encoding="utf-8"))
 
-        # With --force, update overwrites and refreshes hashes
         forced = self.run_ctl_at(shim, ["update", "--force"], env)
         self.assertEqual(forced.returncode, 0, forced.stderr)
         self.assertIn("<!-- copy v0.2.0 -->", copied_skill.read_text(encoding="utf-8"))
         self.assertNotIn("<!-- local edit -->", copied_skill.read_text(encoding="utf-8"))
 
-        # Post-update uninstall succeeds cleanly with zero residue
         uninstall = self.run_ctl_at(shim, ["uninstall"], env)
         self.assertEqual(uninstall.returncode, 0, uninstall.stderr)
         self.assertEqual(snapshot_tree(home), before)
@@ -536,12 +744,11 @@ class InstallerTests(unittest.TestCase):
 
         work_ctl = work / "bin" / "expectations-ctl"
         self.assertEqual(
-            self.run_ctl_at(work_ctl, ["install", "--editable", str(work)], env).returncode,
+            self.run_ctl_at(work_ctl, ["install", "--yes", "--editable", str(work)], env).returncode,
             0,
         )
         shim = home / ".local" / "bin" / "expectations-ctl"
 
-        # Editable update reports live checkout and refreshes manifest version
         (work / "VERSION").write_text("0.4.0\n", encoding="utf-8")
         check = self.run_ctl_at(shim, ["update", "--check"], env)
         self.assertEqual(check.returncode, 0, check.stderr)
@@ -553,7 +760,6 @@ class InstallerTests(unittest.TestCase):
         status = json.loads(self.run_ctl_at(shim, ["status", "--json"], env).stdout)
         self.assertEqual(status["version"], "0.4.0")
 
-        # --ref on editable install fails closed
         ref_err = self.run_ctl_at(shim, ["update", "--ref", "main"], env)
         self.assertEqual(ref_err.returncode, 2)
         self.assertIn("Cannot switch --ref on an editable install", ref_err.stderr)
@@ -564,10 +770,9 @@ class InstallerTests(unittest.TestCase):
         (home / ".claude").mkdir()
 
         work_ctl = work / "bin" / "expectations-ctl"
-        self.assertEqual(self.run_ctl_at(work_ctl, ["install"], env).returncode, 0)
+        self.assertEqual(self.run_ctl_at(work_ctl, ["install", "--yes"], env).returncode, 0)
         shim = home / ".local" / "bin" / "expectations-ctl"
 
-        # Push a broken initialize_expectations.py to origin
         (work / "VERSION").write_text("0.9.9\n", encoding="utf-8")
         bad_script = work / "skills" / "initialize-expectations" / "scripts" / "initialize_expectations.py"
         bad_script.write_text("def broken(:\n", encoding="utf-8")
@@ -579,7 +784,6 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(failed.returncode, 2)
         self.assertIn("failed self-validation", failed.stderr)
 
-        # Live install remains intact at 0.1.0
         status = json.loads(self.run_ctl_at(shim, ["status", "--json"], env).stdout)
         self.assertEqual(status["version"], "0.1.0")
         self.assertEqual(status["targets"][0]["status"], "ok")
@@ -606,7 +810,78 @@ class InstallerTests(unittest.TestCase):
         self.addCleanup(_shutdown)
         return f"http://127.0.0.1:{port}"
 
-    def test_curl_pipe_sh_remote_install_functional_and_zero_residue_uninstall(self):
+    def test_curl_pipe_sh_interactive_via_dev_tty_with_two_codex_folders(self):
+        root, home, env = self.make_sandbox()
+        tmp_dir = root / "tmp"
+        tmp_dir.mkdir()
+        env["TMPDIR"] = str(tmp_dir)
+        env.pop("EXPECTATIONS_NO_TTY", None)
+
+        (home / ".claude").mkdir()
+        (home / ".codex").mkdir()
+        (home / ".codex-personal").mkdir()
+        before = snapshot_tree(home)
+
+        base_url = self.start_http_repo_server(REPO_ROOT)
+        env["EXPECTATIONS_RAW_BASE_URL"] = base_url
+
+        # Drive true `curl -sSL <url>/install.sh | sh` over a real PTY (/dev/tty)
+        rc, output = self.run_in_pty(
+            ["sh", "-c", f'curl -sSL "{base_url}/install.sh" | sh'],
+            env=env,
+            cwd=root,
+            responses=[
+                ("Install for Claude Code?", ""),
+                ("Claude Code folder", ""),
+                ("Add another Claude Code folder?", ""),
+                ("Install for Codex?", ""),
+                ("Codex folder", ""),
+                ("Add another Codex folder?", "~/.codex-personal"),
+                ("Add another Codex folder?", ""),
+                ("Install for Cursor?", ""),
+                ("Add another custom tool folder?", ""),
+                ("Install mode", "1"),
+                ("Proceed with installation?", "y"),
+            ],
+        )
+        self.assertEqual(rc, 0, output)
+        self.assertEqual(list(tmp_dir.iterdir()), [])
+
+        claude_skill = home / ".claude" / "skills" / "initialize-expectations"
+        codex_work = home / ".codex" / "skills" / "initialize-expectations"
+        codex_personal = home / ".codex-personal" / "skills" / "initialize-expectations"
+        for target in (claude_skill, codex_work, codex_personal):
+            self.assertTrue(target.is_symlink(), f"Missing symlink {target}")
+            self.assertTrue((target / "SKILL.md").is_file())
+
+        shim = home / ".local" / "bin" / "expectations-ctl"
+        status = subprocess.run(
+            [str(shim), "status", "--json"],
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(status.returncode, 0, status.stderr)
+        status_data = json.loads(status.stdout)
+        self.assertEqual(status_data["source"]["kind"], "remote")
+        self.assertEqual(
+            {t["path"] for t in status_data["targets"]},
+            {str(claude_skill), str(codex_work), str(codex_personal)},
+        )
+
+        # Zero-residue uninstall via installed shim removes all targets including custom Codex
+        uninstall = subprocess.run(
+            [str(shim), "uninstall"],
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(uninstall.returncode, 0, uninstall.stderr)
+        self.assertEqual(snapshot_tree(home), before)
+
+    def test_curl_pipe_sh_non_interactive_fallback_without_tty(self):
         root, home, env = self.make_sandbox()
         tmp_dir = root / "tmp"
         tmp_dir.mkdir()
@@ -620,21 +895,19 @@ class InstallerTests(unittest.TestCase):
         base_url = self.start_http_repo_server(REPO_ROOT)
         env["EXPECTATIONS_RAW_BASE_URL"] = base_url
 
-        # Simulate true `curl -sSL <url>/install.sh | sh` from an unrelated directory
+        # start_new_session=True detaches /dev/tty to simulate headless CI `curl | sh`
         proc = subprocess.run(
             ["sh", "-c", f'curl -sSL "{base_url}/install.sh" | sh'],
             cwd=str(root),
             env=env,
+            start_new_session=True,
             check=False,
             capture_output=True,
             text=True,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-
-        # Zero leftover temp files from install.sh
         self.assertEqual(list(tmp_dir.iterdir()), [])
 
-        # Installed shim, store, and skill target are present and functional
         shim = home / ".local" / "bin" / "expectations-ctl"
         self.assertTrue(shim.is_symlink())
         claude_skill = home / ".claude" / "skills" / "initialize-expectations"
@@ -660,18 +933,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(status_data["cli_shim"]["status"], "ok")
         self.assertEqual({t["harness"] for t in status_data["targets"]}, {"claude"})
 
-        # Verify installed CLI subcommands work end-to-end
-        instr = subprocess.run(
-            [str(shim), "print-global-instruction", "--harness", "claude"],
-            env=env,
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(instr.returncode, 0, instr.stderr)
-        self.assertIn("EXPECTATIONS.md files contain mandatory", instr.stdout)
-
-        # Verify installed skill script works on a sample workspace
+        # Installed skill script works on a sample workspace
         workspace = root / "sample_ws"
         workspace.mkdir()
         init_script = claude_skill / "scripts" / "initialize_expectations.py"
@@ -698,10 +960,8 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(init_proc.returncode, 0, init_proc.stderr)
         self.assertTrue((workspace / "EXPECTATIONS.md").is_file())
 
-        # Global prompt file untouched
         self.assertEqual(claude_md.read_text(encoding="utf-8"), "# user claude prompt\n")
 
-        # One-command zero-residue uninstall via the installed shim itself
         uninstall = subprocess.run(
             [str(shim), "uninstall"],
             env=env,
@@ -713,14 +973,15 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(snapshot_tree(home), before)
         self.assertEqual(claude_md.read_text(encoding="utf-8"), "# user claude prompt\n")
 
-    def test_curl_pipe_sh_with_args_remote_update_and_standalone_script(self):
+    def test_curl_pipe_sh_with_yes_flag_remote_update_and_standalone_script(self):
         root, home, env = self.make_sandbox()
         tmp_dir = root / "tmp"
         tmp_dir.mkdir()
         env["TMPDIR"] = str(tmp_dir)
+        (home / ".claude").mkdir()
+        (home / ".codex").mkdir()
         before = snapshot_tree(home)
 
-        # Copy repo files to a mutable directory served over HTTP
         served = root / "served_repo"
         served.mkdir()
         shutil.copy2(REPO_ROOT / "install.sh", served / "install.sh")
@@ -733,9 +994,9 @@ class InstallerTests(unittest.TestCase):
         env["EXPECTATIONS_RAW_BASE_URL"] = base_url
         env["EXPECTATIONS_REMOTE_URL"] = ""
 
-        # Pipe with arguments via `sh -s -- --all --mode copy`
+        # Pipe with --yes --mode copy
         proc = subprocess.run(
-            ["sh", "-c", f'curl -sSL "{base_url}/install.sh" | sh -s -- --all --mode copy'],
+            ["sh", "-c", f'curl -sSL "{base_url}/install.sh" | sh -s -- --yes --mode copy'],
             cwd=str(root),
             env=env,
             check=False,
@@ -747,10 +1008,9 @@ class InstallerTests(unittest.TestCase):
 
         shim = home / ".local" / "bin" / "expectations-ctl"
         self.assertTrue(shim.is_file())
-        for sub in (".claude", ".codex", ".cursor"):
+        for sub in (".claude", ".codex"):
             self.assertTrue((home / sub / "skills" / "initialize-expectations" / "SKILL.md").is_file())
 
-        # Bump served version and verify HTTP fallback update works
         (served / "VERSION").write_text("0.2.0\n", encoding="utf-8")
         upd = subprocess.run(
             [str(shim), "update"],
@@ -762,7 +1022,6 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(upd.returncode, 0, upd.stderr)
         self.assertIn("Updated expectations 0.1.0 -> 0.2.0", upd.stdout)
 
-        # Zero-residue uninstall
         uninstall = subprocess.run(
             [str(shim), "uninstall"],
             env=env,
@@ -773,13 +1032,15 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(uninstall.returncode, 0, uninstall.stderr)
         self.assertEqual(snapshot_tree(home), before)
 
-        # Standalone install.sh (not inside a clone) also fetches remotely
+        # Standalone install.sh (not inside a clone) accepts piped interactive answers
         standalone = root / "standalone_install.sh"
         shutil.copy2(REPO_ROOT / "install.sh", standalone)
+        cursor_only = "\n".join(["n", "n", "y", "", "", "", "1", "y"]) + "\n"
         proc2 = subprocess.run(
-            ["sh", str(standalone), "--harnesses", "cursor"],
+            ["sh", str(standalone)],
             cwd=str(root),
             env=env,
+            input=cursor_only,
             check=False,
             capture_output=True,
             text=True,
@@ -802,7 +1063,6 @@ class InstallerTests(unittest.TestCase):
         (home / ".claude").mkdir()
         before = snapshot_tree(home)
 
-        # Serve a directory that has install.sh but is missing bin/expectations-ctl (404)
         broken_served = root / "broken_repo"
         broken_served.mkdir()
         shutil.copy2(REPO_ROOT / "install.sh", broken_served / "install.sh")
@@ -810,7 +1070,7 @@ class InstallerTests(unittest.TestCase):
         env["EXPECTATIONS_RAW_BASE_URL"] = base_url
 
         proc = subprocess.run(
-            ["sh", "-c", f'curl -sSL "{base_url}/install.sh" | sh'],
+            ["sh", "-c", f'curl -sSL "{base_url}/install.sh" | sh -s -- --yes'],
             cwd=str(root),
             env=env,
             check=False,

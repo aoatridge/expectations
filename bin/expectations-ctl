@@ -32,11 +32,11 @@ REMOTE_PAYLOAD_FILES = (
     "skills/initialize-expectations/scripts/initialize_expectations.py",
 )
 
-KNOWN_HARNESSES: dict[str, tuple[str, str]] = {
-    "claude": (".claude", "skills"),
-    "codex": (".codex", "skills"),
-    "cursor": (".cursor", "skills"),
-}
+KNOWN_HARNESSES: tuple[tuple[str, str, str, str], ...] = (
+    ("claude", "Claude Code", ".claude", "skills"),
+    ("codex", "Codex", ".codex", "skills"),
+    ("cursor", "Cursor", ".cursor", "skills"),
+)
 
 
 class ControllerError(Exception):
@@ -203,22 +203,6 @@ def resolve_source_root(editable: str | None) -> Path:
     return Path(__file__).resolve().parents[1]
 
 
-def parse_custom_target(spec: str) -> tuple[str, Path]:
-    if "=" not in spec:
-        raise ControllerError(f"Invalid --target '{spec}': expected <name>=<dir>")
-    name, raw_dir = spec.split("=", 1)
-    name = name.strip()
-    raw_dir = raw_dir.strip()
-    if not name or not raw_dir:
-        raise ControllerError(f"Invalid --target '{spec}': both name and dir are required")
-    target_parent = Path(raw_dir).expanduser()
-    if not target_parent.is_absolute():
-        target_parent = (Path.cwd() / target_parent)
-    # Resolve existing prefix while preserving non-existent tail components
-    resolved_parent = resolve_path_preserve_tail(target_parent)
-    return name, resolved_parent / SKILL_NAME
-
-
 def resolve_path_preserve_tail(path: Path) -> Path:
     """Resolve symlinks in the deepest existing ancestor while keeping non-existent tail."""
     tail: list[str] = []
@@ -235,52 +219,220 @@ def resolve_path_preserve_tail(path: Path) -> Path:
     return base
 
 
-def resolve_install_targets(
-    harnesses_arg: list[str] | None,
-    install_all: bool,
-    custom_targets: list[str] | None,
-) -> list[tuple[str, Path]]:
-    """Determine (harness_name, install_path) pairs according to flags or auto-detection."""
+def normalize_target_skill_path(raw_path: str) -> Path:
+    """Normalize a user-supplied tool or skills folder into the skill install path."""
+    cleaned = raw_path.strip()
+    if not cleaned:
+        raise ControllerError("Target path cannot be empty.")
+    candidate = Path(cleaned).expanduser()
+    if not candidate.is_absolute():
+        candidate = Path.cwd() / candidate
+    resolved = resolve_path_preserve_tail(candidate)
+    if resolved.name == SKILL_NAME:
+        return resolved
+    if resolved.name == "skills":
+        return resolved / SKILL_NAME
+    return resolved / "skills" / SKILL_NAME
+
+
+def format_display_path(path: Path) -> str:
+    """Display path using ~ when located under the user's home directory."""
     home = get_home_dir()
-    selected: list[tuple[str, Path]] = []
-    seen_names: set[str] = set()
+    try:
+        rel = path.relative_to(home)
+        return f"~/{rel.as_posix()}" if rel.parts else "~"
+    except ValueError:
+        return str(path)
 
-    def _add(name: str, path: Path) -> None:
-        if name not in seen_names:
-            seen_names.add(name)
-            selected.append((name, path))
 
-    explicit = bool(harnesses_arg or install_all or custom_targets)
+def derive_custom_harness_name(target_skill_path: Path) -> str:
+    """Derive a readable label for a custom tool folder."""
+    parent = target_skill_path.parent
+    if parent.name == "skills" and parent.parent != parent:
+        candidate = parent.parent.name
+    else:
+        candidate = parent.name
+    cleaned = candidate.lstrip(".").strip()
+    return cleaned or "custom"
 
-    if install_all:
-        for name, (home_sub, skills_sub) in KNOWN_HARNESSES.items():
-            _add(name, home / home_sub / skills_sub / SKILL_NAME)
 
-    if harnesses_arg:
-        for raw_group in harnesses_arg:
-            for item in raw_group.split(","):
-                name = item.strip().lower()
-                if not name:
-                    continue
-                if name not in KNOWN_HARNESSES:
-                    known = ", ".join(sorted(KNOWN_HARNESSES))
-                    raise ControllerError(
-                        f"Unknown harness '{name}'. Supported harnesses: {known}"
-                    )
-                home_sub, skills_sub = KNOWN_HARNESSES[name]
-                _add(name, home / home_sub / skills_sub / SKILL_NAME)
+def detect_default_targets() -> list[tuple[str, Path]]:
+    """Auto-detect standard tool folders (~/.claude, ~/.codex, ~/.cursor)."""
+    home = get_home_dir()
+    detected: list[tuple[str, Path]] = []
+    for key, _, home_sub, skills_sub in KNOWN_HARNESSES:
+        if (home / home_sub).is_dir():
+            detected.append((key, home / home_sub / skills_sub / SKILL_NAME))
+    return detected
 
-    if custom_targets:
-        for spec in custom_targets:
-            name, path = parse_custom_target(spec)
-            _add(name, path)
 
-    if not explicit:
-        for name, (home_sub, skills_sub) in KNOWN_HARNESSES.items():
-            if (home / home_sub).is_dir():
-                _add(name, home / home_sub / skills_sub / SKILL_NAME)
+class PromptReader:
+    """Read interactive prompt responses from a TTY or piped script, detecting EOF cleanly."""
 
-    return selected
+    def __init__(self, stream: Any) -> None:
+        self.stream = stream
+        self.is_tty = bool(getattr(stream, "isatty", lambda: False)())
+        self._buffered: str | None = None
+        self._eof = False
+
+    def has_interactive_input(self) -> bool:
+        if self.is_tty:
+            return True
+        if self._buffered is not None:
+            return True
+        if self._eof:
+            return False
+        line = self.stream.readline()
+        if line == "":
+            self._eof = True
+            return False
+        self._buffered = line
+        return True
+
+    def ask(self, prompt: str) -> str | None:
+        sys.stdout.write(prompt)
+        sys.stdout.flush()
+        if self._buffered is not None:
+            line = self._buffered
+            self._buffered = None
+            return line.rstrip("\r\n")
+        try:
+            line = self.stream.readline()
+        except KeyboardInterrupt:
+            print()
+            raise ControllerError("Installation cancelled by user.")
+        if line == "":
+            self._eof = True
+            return None
+        return line.rstrip("\r\n")
+
+
+def ask_yes_no(reader: PromptReader, prompt: str, default: bool) -> bool:
+    """Prompt for a yes/no response, returning default on empty input or EOF."""
+    while True:
+        raw = reader.ask(prompt)
+        if raw is None:
+            return default
+        cleaned = raw.strip().lower()
+        if not cleaned:
+            return default
+        if cleaned in ("y", "yes"):
+            return True
+        if cleaned in ("n", "no"):
+            return False
+        print("Please answer y or n.")
+
+
+def parse_path_list(raw: str) -> list[str]:
+    """Split a comma-separated list of user-entered paths."""
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def run_interactive_install_prompts(
+    reader: PromptReader,
+    version: str,
+    store_dir: Path,
+    cli_shim: Path,
+    cli_mode: str | None,
+) -> tuple[list[tuple[str, Path]], str] | None:
+    """Guide the user interactively through choosing tools, folders, and install mode."""
+    home = get_home_dir()
+    print(f"Installing {PACKAGE_NAME} {version}")
+    print("Choose which tools and folders to install the initialize-expectations skill into.")
+    print("Press Enter to accept defaults, or type custom path(s) (comma-separated or one by one).\n")
+
+    targets: list[tuple[str, Path]] = []
+    seen_paths: set[str] = set()
+
+    def _add_target(harness: str, skill_path: Path) -> None:
+        key = str(skill_path)
+        if key not in seen_paths:
+            seen_paths.add(key)
+            targets.append((harness, skill_path))
+
+    for harness_key, display_name, home_sub, _ in KNOWN_HARNESSES:
+        default_root = home / home_sub
+        detected = default_root.is_dir()
+        default_display = f"~/{home_sub}"
+        status_hint = f"detected {default_display}" if detected else f"default {default_display}"
+        yn_hint = "[Y/n]" if detected else "[y/N]"
+        if not ask_yes_no(reader, f"Install for {display_name}? {yn_hint} ({status_hint}): ", default=detected):
+            continue
+
+        raw_first = reader.ask(f"  {display_name} folder [{default_display}]: ")
+        if raw_first is None or not raw_first.strip():
+            _add_target(harness_key, normalize_target_skill_path(str(default_root)))
+        else:
+            for item in parse_path_list(raw_first):
+                _add_target(harness_key, normalize_target_skill_path(item))
+
+        while True:
+            extra = reader.ask(f"  Add another {display_name} folder? (path, or Enter to continue): ")
+            if extra is None:
+                break
+            extra_stripped = extra.strip()
+            if not extra_stripped or extra_stripped.lower() in ("n", "no"):
+                break
+            if extra_stripped.lower() in ("y", "yes"):
+                extra_path = reader.ask(f"  Additional {display_name} folder path: ")
+                if extra_path is None or not extra_path.strip():
+                    break
+                for item in parse_path_list(extra_path):
+                    _add_target(harness_key, normalize_target_skill_path(item))
+                continue
+            for item in parse_path_list(extra_stripped):
+                _add_target(harness_key, normalize_target_skill_path(item))
+
+    while True:
+        custom = reader.ask("Add another custom tool folder? (path, or Enter to continue): ")
+        if custom is None:
+            break
+        custom_stripped = custom.strip()
+        if not custom_stripped or custom_stripped.lower() in ("n", "no"):
+            break
+        if custom_stripped.lower() in ("y", "yes"):
+            custom_path = reader.ask("  Custom tool folder path: ")
+            if custom_path is None or not custom_path.strip():
+                break
+            for item in parse_path_list(custom_path):
+                skill_path = normalize_target_skill_path(item)
+                _add_target(derive_custom_harness_name(skill_path), skill_path)
+            continue
+        for item in parse_path_list(custom_stripped):
+            skill_path = normalize_target_skill_path(item)
+            _add_target(derive_custom_harness_name(skill_path), skill_path)
+
+    if not targets:
+        print("\nNo target folders selected. Installation cancelled.")
+        return None
+
+    if cli_mode is not None:
+        mode = cli_mode
+    else:
+        while True:
+            raw_mode = reader.ask("\nInstall mode [1=symlink (default), 2=copy] [1]: ")
+            if raw_mode is None or not raw_mode.strip() or raw_mode.strip().lower() in ("1", "symlink"):
+                mode = "symlink"
+                break
+            if raw_mode.strip().lower() in ("2", "copy"):
+                mode = "copy"
+                break
+            print("Please enter 1 (symlink) or 2 (copy).")
+
+    print("\nInstall summary:")
+    print(f"  Version: {version}")
+    print(f"  Mode:    {mode}")
+    print(f"  Store:   {format_display_path(store_dir)}")
+    print(f"  CLI:     {format_display_path(cli_shim)}")
+    print("  Targets:")
+    for harness, target_path in targets:
+        print(f"    - [{harness}] {format_display_path(target_path)}")
+
+    if not ask_yes_no(reader, "\nProceed with installation? [Y/n]: ", default=True):
+        print("Installation cancelled.")
+        return None
+
+    return targets, mode
 
 
 def load_manifest(store_dir: Path) -> dict[str, Any] | None:
@@ -365,17 +517,31 @@ def cmd_install(args: argparse.Namespace) -> int:
     source_root = resolve_source_root(args.editable)
     version, src_ctl, src_skill_dir = validate_source_root(source_root)
     editable = args.editable is not None
-    mode = args.mode
-
-    targets = resolve_install_targets(args.harnesses, args.all, args.target)
-    if not targets:
-        raise ControllerError(
-            "No supported harness directories detected (~/.claude, ~/.codex, ~/.cursor). "
-            "Specify --harnesses, --all, or --target <name>=<dir>."
-        )
 
     store_dir = get_store_dir()
     cli_shim = get_cli_shim_path()
+
+    reader = PromptReader(sys.stdin)
+    if not args.yes and reader.has_interactive_input():
+        prompt_result = run_interactive_install_prompts(
+            reader=reader,
+            version=version,
+            store_dir=store_dir,
+            cli_shim=cli_shim,
+            cli_mode=args.mode,
+        )
+        if prompt_result is None:
+            return 0
+        targets, mode = prompt_result
+    else:
+        mode = args.mode or "symlink"
+        targets = detect_default_targets()
+        if not targets:
+            raise ControllerError(
+                "No supported harness directories detected (~/.claude, ~/.codex, ~/.cursor). "
+                "Run interactively to choose custom target folders."
+            )
+
     existing_manifest = load_manifest(store_dir)
 
     existing_targets_by_path: dict[str, dict[str, Any]] = {}
@@ -696,47 +862,6 @@ def cmd_status(args: argparse.Namespace) -> int:
     for item in target_statuses:
         suffix = f" ({item['detail']})" if item["detail"] else ""
         print(f"Target [{item['harness']}]: {item['path']} [{item['status']}]{suffix}")
-    return 0
-
-
-def locate_skill_script() -> Path:
-    """Locate initialize_expectations.py from the repo, store, or editable manifest."""
-    candidates: list[Path] = [
-        Path(__file__).resolve().parents[1] / "skills" / SKILL_NAME / "scripts" / "initialize_expectations.py",
-        get_store_dir() / "skills" / SKILL_NAME / "scripts" / "initialize_expectations.py",
-    ]
-    manifest = load_manifest(get_store_dir())
-    if manifest:
-        source_path = manifest.get("source", {}).get("path")
-        if source_path:
-            candidates.append(
-                Path(source_path) / "skills" / SKILL_NAME / "scripts" / "initialize_expectations.py"
-            )
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    raise ControllerError(
-        "Unable to locate initialize_expectations.py. Install expectations or run from a valid checkout."
-    )
-
-
-def cmd_print_global_instruction(args: argparse.Namespace) -> int:
-    script = locate_skill_script()
-    proc = subprocess.run(
-        [
-            sys.executable,
-            str(script),
-            "--print-global-instruction",
-            "--harness",
-            args.harness,
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
-        raise ControllerError(proc.stderr.strip() or "Failed to print global instruction")
-    sys.stdout.write(proc.stdout)
     return 0
 
 
@@ -1097,7 +1222,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     install_parser = subparsers.add_parser(
         "install",
-        help="Install expectations into detected or specified agent harnesses.",
+        help="Interactively install expectations into agent harnesses (or use --yes for detected defaults).",
+    )
+    install_parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Accept detected default targets and install mode without prompting.",
     )
     install_parser.add_argument(
         "--dry-run",
@@ -1105,25 +1236,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Show planned actions without changing any files.",
     )
     install_parser.add_argument(
-        "--harnesses",
-        action="append",
-        help="Comma-separated harness names (claude,codex,cursor).",
-    )
-    install_parser.add_argument(
-        "--all",
-        action="store_true",
-        help="Install into all known harnesses (claude, codex, cursor).",
-    )
-    install_parser.add_argument(
-        "--target",
-        action="append",
-        metavar="NAME=DIR",
-        help="Install into a custom harness skills directory (installs DIR/initialize-expectations).",
-    )
-    install_parser.add_argument(
         "--mode",
         choices=("symlink", "copy"),
-        default="symlink",
+        default=None,
         help="Install mode for harness targets and CLI shim (default: symlink).",
     )
     install_parser.add_argument(
@@ -1164,18 +1279,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output status as JSON.",
     )
     status_parser.set_defaults(func=cmd_status)
-
-    global_parser = subparsers.add_parser(
-        "print-global-instruction",
-        help="Print the opt-in global discovery instruction with optional harness placement hint.",
-    )
-    global_parser.add_argument(
-        "--harness",
-        choices=("claude", "codex", "cursor", "generic"),
-        default="generic",
-        help="Target harness placement hint (default: generic).",
-    )
-    global_parser.set_defaults(func=cmd_print_global_instruction)
 
     update_parser = subparsers.add_parser(
         "update",

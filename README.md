@@ -12,21 +12,20 @@ Zero third-party dependencies — built with Python 3 stdlib and a thin POSIX `i
 curl -sSL https://raw.githubusercontent.com/aoatridge/expectations/main/install.sh | sh
 ```
 
-By default, the installer auto-detects installed harnesses (`~/.claude`, `~/.codex`, `~/.cursor`), places a canonical copy and `manifest.json` in `~/.local/share/expectations` (or `$XDG_DATA_HOME/expectations`), installs a CLI shim at `~/.local/bin/expectations-ctl`, and links `initialize-expectations` into each detected harness.
+Running the installer launches a short interactive setup in your terminal (it automatically attaches to `/dev/tty` even when piped through `curl | sh`):
 
-Pass installer flags through `sh -s --` to customize targets or mode:
+1. **Choose your tools and folders:** For each tool (Claude Code, Codex, Cursor), the installer detects standard folders (`~/.claude`, `~/.codex`, `~/.cursor`) as defaults. Press **Enter** to accept a default, type a custom path, or add multiple folders for the same tool — for example, both `~/.codex` and `~/.codex-personal` if you run separate work and personal Codex setups.
+2. **Add any other tool folder (optional):** Type a path for any other agent tool, or press **Enter** to skip.
+3. **Pick install mode:** Choose `symlink` (default, easy updates from the canonical store) or `copy`.
+4. **Confirm:** Review the summary and confirm before any files are written.
+
+The installer places a canonical copy and `manifest.json` in `~/.local/share/expectations` (or `$XDG_DATA_HOME/expectations`), installs a CLI shim at `~/.local/bin/expectations-ctl`, and links or copies `initialize-expectations` into every folder you selected.
+
+For automated or non-interactive runs (such as CI), pass `--yes` to accept detected defaults without prompting, or `--dry-run` to preview without changing any files:
 
 ```sh
-# Target specific harnesses, all harnesses, or a custom directory
-curl -sSL https://raw.githubusercontent.com/aoatridge/expectations/main/install.sh | sh -s -- --harnesses claude,codex
-curl -sSL https://raw.githubusercontent.com/aoatridge/expectations/main/install.sh | sh -s -- --all
-curl -sSL https://raw.githubusercontent.com/aoatridge/expectations/main/install.sh | sh -s -- --target my-agent=/path/to/my-agent/skills
-
-# Preview without modifying any files
-curl -sSL https://raw.githubusercontent.com/aoatridge/expectations/main/install.sh | sh -s -- --dry-run
-
-# Copy files instead of symlinking from the canonical store
-curl -sSL https://raw.githubusercontent.com/aoatridge/expectations/main/install.sh | sh -s -- --mode copy
+curl -sSL https://raw.githubusercontent.com/aoatridge/expectations/main/install.sh | sh -s -- --yes
+curl -sSL https://raw.githubusercontent.com/aoatridge/expectations/main/install.sh | sh -s -- --yes --dry-run
 ```
 
 ### Zero-Residue Uninstall
@@ -37,7 +36,7 @@ expectations-ctl uninstall
 
 (If `~/.local/bin` is not yet on your `PATH`, run `~/.local/bin/expectations-ctl uninstall`.)
 
-`uninstall` verifies ownership (symlink targets / SHA-256 hashes) and removes every file, symlink, manifest, and empty directory created by the installer in one command. It fails closed if a managed target was repointed or edited by hand (pass `--force` to override), and never modifies user prompt files (`CLAUDE.md`, `AGENTS.md`, etc.) or project `EXPECTATIONS.md` files.
+`uninstall` verifies ownership (symlink targets / SHA-256 hashes) and removes every file, symlink, manifest, and empty directory created by the installer — including any custom or multi-instance folders — in one command. It fails closed if a managed target was repointed or edited by hand (pass `--force` to override), and never modifies user prompt files (`CLAUDE.md`, `AGENTS.md`, etc.) or project `EXPECTATIONS.md` files.
 
 ```sh
 # Inspect installation status or preview uninstall
@@ -58,6 +57,13 @@ When developing locally inside a clone of this repository, `./install.sh` uses y
 ## How `EXPECTATIONS.md` Works
 
 Expectations accumulate from the repository root down to the target file's directory. Rules with different `kebab-case` subjects accumulate; when the same subject appears deeper in the tree, the closest expectation wins.
+
+### Managing Expectations
+
+You do not need any manual CLI commands to edit `EXPECTATIONS.md`:
+
+- **Through your AI agent:** Ask your agent in plain language (for example, *"add an expectation for this folder that..."*, *"what are my expectations for this folder?"*, or *"remove the `orm-queries` expectation here"*). The installed `initialize-expectations` skill handles creating, updating, resolving, and validating rules.
+- **Directly in your editor:** `EXPECTATIONS.md` files are plain Markdown files — you can read and edit them directly at any time.
 
 ### Multi-App Repository Example (e.g., Django)
 
@@ -107,35 +113,9 @@ For flat packages, keep most rules in the root `EXPECTATIONS.md` grouped under `
 - `strict-types`: Avoid any; use explicit interfaces or unknown.
 ```
 
-## CLI Subcommands
-
-Invoke `initialize_expectations.py` from the installed skill directory (all commands support optional `--root <dir>` for non-Git workspaces):
-
-```sh
-SCRIPT=~/.local/share/expectations/skills/initialize-expectations/scripts/initialize_expectations.py
-
-# Create or surgically update a rule (atomic UTF-8 write, canonical sorting)
-python3 "$SCRIPT" apps/billing \
-  --category Money \
-  --subject decimal-currency \
-  --expectation "Represent all monetary values with Decimal, never float."
-
-# Resolve effective merged expectations with provenance & override chains
-python3 "$SCRIPT" resolve apps/billing/services/invoices.py
-python3 "$SCRIPT" resolve apps/billing/services/invoices.py --format json
-
-# Validate all EXPECTATIONS.md files in a repo or subtree (fails closed)
-python3 "$SCRIPT" validate .
-
-# Surgically remove a subject and prune empty categories
-python3 "$SCRIPT" remove apps/billing --subject decimal-currency
-
-# List all EXPECTATIONS.md files and rule counts across a repo
-python3 "$SCRIPT" list .
-python3 "$SCRIPT" list . --json
-```
-
 ## Updating
+
+`expectations-ctl` exposes only lifecycle management commands: `install`, `uninstall`, `status`, and `update`.
 
 ```sh
 # Check current vs. latest without modifying files
@@ -160,14 +140,39 @@ In `--editable` mode, symlink targets track your live checkout directly; `expect
 
 Global discovery is **strictly opt-in** and is never injected automatically during `install`, `update`, or normal skill runs.
 
-1. **Per-session opt-in (no global config edits):** Ask your agent to *"load the expectations discovery instruction"* so it runs `--print-global-instruction` and follows the contract for that session only.
-2. **One-time print-only global setup:** Print the verbatim instruction block with a harness-specific placement hint and paste it manually:
+If you want your coding agent to automatically discover and enforce `EXPECTATIONS.md` files in every session, copy and paste the snippet below into your tool's global instruction file:
 
-```sh
-expectations-ctl print-global-instruction --harness claude   # ~/.claude/CLAUDE.md
-expectations-ctl print-global-instruction --harness codex    # ~/.codex/AGENTS.md
-expectations-ctl print-global-instruction --harness cursor   # Cursor User Rules
-expectations-ctl print-global-instruction --harness generic  # Main system prompt
+- **Claude Code:** `~/.claude/CLAUDE.md`
+- **Codex:** `~/.codex/AGENTS.md` (or `<your-codex-folder>/AGENTS.md` for custom Codex folders)
+- **Cursor:** Cursor Settings -> Rules -> User Rules
+- **Other harnesses:** Your main system prompt
+
+```text
+EXPECTATIONS.md files contain mandatory, scoped instructions.
+
+Before planning, investigating, reviewing, delegating, or modifying files:
+
+1. Find every EXPECTATIONS.md from the repository root through each target file's directory.
+2. Resolve expectations from broadest to most specific.
+3. Expectations with different subjects accumulate.
+4. When the same subject appears more than once, the expectation closest to the target file wins.
+5. Treat every resolved expectation as mandatory.
+
+Before delegating work to any sub-agent or review agent:
+
+1. Include the complete resolved expectations in the delegated task.
+2. Require the delegated agent to discover any additional EXPECTATIONS.md files within its narrower scope.
+3. Require the delegated agent to stop if a discovered expectation is unreadable, ambiguous, contradictory, or cannot be followed.
+
+Fail closed:
+
+- If a discovered EXPECTATIONS.md cannot be read, resolved, or delivered to an agent, stop before performing the affected work.
+- If no EXPECTATIONS.md exists in the applicable directory chain, proceed without scoped expectations.
+- If an expectation conflicts with a higher-priority system, developer, safety, or user instruction, stop and explain the conflict.
+- If an expectation is ambiguous enough to affect the result, stop and ask the user.
+- Never silently ignore, weaken, reinterpret, or work around an expectation.
+- Review agents must report every expectation violation as a blocking finding.
+- Do not claim completion until compliance with every applicable expectation has been checked.
 ```
 
 ## Running Tests

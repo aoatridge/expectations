@@ -6,20 +6,22 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 
+IS_PIPED_SHELL=0
+case "$(basename -- "$0")" in
+    sh|dash|bash|zsh|ash|ksh|-sh|-bash|-zsh)
+        IS_PIPED_SHELL=1
+        ;;
+esac
+
 # Use local checkout only when invoked directly from a complete local clone
 # and no remote override is requested.
-if [ -z "${EXPECTATIONS_RAW_BASE_URL:-}" ] && [ -z "${EXPECTATIONS_FORCE_REMOTE:-}" ] && [ -f "$0" ]; then
-    case "$(basename -- "$0")" in
-        sh|dash|bash|zsh|ash|ksh|-sh|-bash|-zsh) ;;
-        *)
-            SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-            if [ -f "$SCRIPT_DIR/bin/expectations-ctl" ] \
-                && [ -f "$SCRIPT_DIR/VERSION" ] \
-                && [ -f "$SCRIPT_DIR/skills/initialize-expectations/SKILL.md" ]; then
-                exec python3 "$SCRIPT_DIR/bin/expectations-ctl" install "$@"
-            fi
-            ;;
-    esac
+if [ "$IS_PIPED_SHELL" -eq 0 ] && [ -z "${EXPECTATIONS_RAW_BASE_URL:-}" ] && [ -z "${EXPECTATIONS_FORCE_REMOTE:-}" ] && [ -f "$0" ]; then
+    SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    if [ -f "$SCRIPT_DIR/bin/expectations-ctl" ] \
+        && [ -f "$SCRIPT_DIR/VERSION" ] \
+        && [ -f "$SCRIPT_DIR/skills/initialize-expectations/SKILL.md" ]; then
+        exec python3 "$SCRIPT_DIR/bin/expectations-ctl" install "$@"
+    fi
 fi
 
 if ! command -v curl >/dev/null 2>&1; then
@@ -69,8 +71,18 @@ chmod +x \
     "$TMP_DIR/bin/expectations-ctl" \
     "$TMP_DIR/skills/initialize-expectations/scripts/initialize_expectations.py"
 
-EXPECTATIONS_INSTALL_SOURCE_KIND="remote" \
-EXPECTATIONS_INSTALL_REMOTE_URL="$REMOTE_GIT_URL" \
-EXPECTATIONS_INSTALL_GIT_REF="$EXPECTATIONS_REF" \
-EXPECTATIONS_INSTALL_RAW_BASE_URL="$RAW_BASE" \
-python3 "$TMP_DIR/bin/expectations-ctl" install "$@"
+# When piped through `curl ... | sh`, stdin is the script stream rather than the keyboard.
+# Attach interactive prompts to /dev/tty when a controlling terminal is available.
+if [ "$IS_PIPED_SHELL" -eq 1 ] && [ ! -t 0 ] && [ -z "${EXPECTATIONS_NO_TTY:-}" ] && ( : </dev/tty ) 2>/dev/null; then
+    EXPECTATIONS_INSTALL_SOURCE_KIND="remote" \
+    EXPECTATIONS_INSTALL_REMOTE_URL="$REMOTE_GIT_URL" \
+    EXPECTATIONS_INSTALL_GIT_REF="$EXPECTATIONS_REF" \
+    EXPECTATIONS_INSTALL_RAW_BASE_URL="$RAW_BASE" \
+    python3 "$TMP_DIR/bin/expectations-ctl" install "$@" </dev/tty
+else
+    EXPECTATIONS_INSTALL_SOURCE_KIND="remote" \
+    EXPECTATIONS_INSTALL_REMOTE_URL="$REMOTE_GIT_URL" \
+    EXPECTATIONS_INSTALL_GIT_REF="$EXPECTATIONS_REF" \
+    EXPECTATIONS_INSTALL_RAW_BASE_URL="$RAW_BASE" \
+    python3 "$TMP_DIR/bin/expectations-ctl" install "$@"
+fi
