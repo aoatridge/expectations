@@ -1278,6 +1278,127 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("--depth", clone_cmds[0])
         self.assertIn("1", clone_cmds[0])
 
+    # --- Copy-pasteable --force refusal hint tests ---
+
+    def test_force_override_hint_remote_curl_pipe_sh_install(self):
+        root, home, env = self.make_sandbox()
+        tmp_dir = root / "tmp"
+        tmp_dir.mkdir()
+        env["TMPDIR"] = str(tmp_dir)
+        unmanaged = home / ".codex" / "skills" / "expectations"
+        unmanaged.mkdir(parents=True)
+        (unmanaged / "notes.txt").write_text("existing\n", encoding="utf-8")
+
+        base_url = self.start_http_repo_server(REPO_ROOT)
+        env["EXPECTATIONS_RAW_BASE_URL"] = base_url
+
+        proc = subprocess.run(
+            ["sh", "-c", f'curl -fsSL "{base_url}/install.sh" | sh -s -- --yes'],
+            cwd=str(root),
+            env=env,
+            start_new_session=True,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn(
+            f"Target already exists and is unmanaged: {unmanaged}",
+            proc.stderr,
+        )
+        self.assertIn(
+            "To override and install anyway, run:\n"
+            f"  curl -fsSL {base_url}/install.sh | sh -s -- --force",
+            proc.stderr,
+        )
+        self.assertEqual(list(tmp_dir.iterdir()), [])
+
+        # Default raw URL fallback when EXPECTATIONS_INSTALL_RAW_BASE_URL is unset
+        remote_default_env = dict(env)
+        remote_default_env.pop("EXPECTATIONS_RAW_BASE_URL", None)
+        remote_default_env.pop("EXPECTATIONS_INSTALL_RAW_BASE_URL", None)
+        remote_default_env["EXPECTATIONS_INSTALL_SOURCE_KIND"] = "remote"
+        proc_default = self.run_ctl(["install", "--yes"], remote_default_env)
+        self.assertEqual(proc_default.returncode, 2)
+        self.assertIn(
+            "To override and install anyway, run:\n"
+            "  curl -fsSL https://raw.githubusercontent.com/aoatridge/expectations/main/install.sh | sh -s -- --force",
+            proc_default.stderr,
+        )
+
+    def test_force_override_hint_local_install_direct_and_script(self):
+        _, home, env = self.make_sandbox()
+        unmanaged = home / ".codex" / "skills" / "expectations"
+        unmanaged.mkdir(parents=True)
+        (unmanaged / "notes.txt").write_text("existing\n", encoding="utf-8")
+
+        # Direct expectations-ctl install refusal
+        direct = self.run_ctl(["install", "--yes"], env)
+        self.assertEqual(direct.returncode, 2)
+        self.assertIn(
+            f"Target already exists and is unmanaged: {unmanaged}",
+            direct.stderr,
+        )
+        self.assertIn(
+            "To override and install anyway, run:\n"
+            "  expectations-ctl install --force",
+            direct.stderr,
+        )
+
+        # Local ./install.sh refusal
+        local_sh = subprocess.run(
+            ["sh", str(INSTALL_SH_PATH), "--yes"],
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(local_sh.returncode, 2)
+        self.assertIn(
+            f"Target already exists and is unmanaged: {unmanaged}",
+            local_sh.stderr,
+        )
+        self.assertIn(
+            "To override and install anyway, run:\n"
+            "  ./install.sh --force",
+            local_sh.stderr,
+        )
+
+    def test_force_override_hint_update_and_uninstall(self):
+        root, home, env = self.make_sandbox()
+        _, work = self.make_git_source_pair(root)
+        (home / ".claude").mkdir()
+
+        work_ctl = work / "bin" / "expectations-ctl"
+        install = self.run_ctl_at(work_ctl, ["install", "--yes", "--mode", "copy"], env)
+        self.assertEqual(install.returncode, 0, install.stderr)
+        shim = home / ".local" / "bin" / "expectations-ctl"
+
+        # Modify installed skill file to trigger fail-closed ownership checks
+        copied_skill = home / ".claude" / "skills" / "expectations" / "SKILL.md"
+        copied_skill.write_text(
+            copied_skill.read_text(encoding="utf-8") + "\n<!-- local edit -->\n",
+            encoding="utf-8",
+        )
+
+        refused_update = self.run_ctl_at(shim, ["update"], env)
+        self.assertEqual(refused_update.returncode, 2)
+        self.assertIn("SKILL.md", refused_update.stderr)
+        self.assertIn(
+            "To override and update anyway, run:\n"
+            "  expectations-ctl update --force",
+            refused_update.stderr,
+        )
+
+        refused_uninstall = self.run_ctl_at(shim, ["uninstall"], env)
+        self.assertEqual(refused_uninstall.returncode, 2)
+        self.assertIn("SKILL.md", refused_uninstall.stderr)
+        self.assertIn(
+            "To override and uninstall anyway, run:\n"
+            "  expectations-ctl uninstall --force",
+            refused_uninstall.stderr,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

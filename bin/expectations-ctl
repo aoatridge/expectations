@@ -22,6 +22,7 @@ from typing import Any
 PACKAGE_NAME = "expectations"
 SKILL_NAME = "expectations"
 MANIFEST_SCHEMA_VERSION = 1
+DEFAULT_RAW_BASE_URL = "https://raw.githubusercontent.com/aoatridge/expectations/main"
 IGNORED_NAMES = {".DS_Store", "__pycache__"}
 IGNORED_SUFFIXES = (".pyc", ".pyo")
 REMOTE_PAYLOAD_FILES = (
@@ -517,6 +518,36 @@ def remove_path(path: Path) -> None:
         shutil.rmtree(path)
 
 
+def format_force_override_error(
+    header: str,
+    items: list[str],
+    action: str,
+    command: str,
+) -> str:
+    """Format a fail-closed refusal error with a copy-pasteable --force hint."""
+    details = "\n  - ".join(items)
+    return (
+        f"{header}:\n"
+        f"  - {details}\n\n"
+        f"To override and {action} anyway, run:\n"
+        f"  {command}"
+    )
+
+
+def get_install_force_command(editable: bool) -> str:
+    """Return the exact copy-pasteable --force command matching how install was invoked."""
+    install_source_kind = os.environ.get("EXPECTATIONS_INSTALL_SOURCE_KIND", "").strip()
+    if not editable and install_source_kind == "remote":
+        raw_base_url = (
+            os.environ.get("EXPECTATIONS_INSTALL_RAW_BASE_URL", "").strip().rstrip("/")
+            or DEFAULT_RAW_BASE_URL
+        )
+        return f"curl -fsSL {raw_base_url}/install.sh | sh -s -- --force"
+    if not editable and install_source_kind == "local_script":
+        return "./install.sh --force"
+    return "expectations-ctl install --force"
+
+
 def cmd_install(args: argparse.Namespace) -> int:
     source_root = resolve_source_root(args.editable)
     version, src_ctl, src_skill_dir = validate_source_root(source_root)
@@ -576,9 +607,13 @@ def cmd_install(args: argparse.Namespace) -> int:
                 conflicts.append(f"Target already exists and is unmanaged: {target_path}")
 
     if conflicts:
-        details = "\n  - ".join(conflicts)
         raise ControllerError(
-            f"Refusing to overwrite modified or unmanaged path(s) (use --force to override):\n  - {details}"
+            format_force_override_error(
+                "Refusing to overwrite modified or unmanaged path(s) (use --force to override)",
+                conflicts,
+                "install",
+                get_install_force_command(editable),
+            )
         )
 
     # Determine where symlinks will point
@@ -759,9 +794,13 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
             errors.append(f"Target [{entry.get('harness', 'unknown')}]: {err}")
 
     if errors and not args.force:
-        details = "\n  - ".join(errors)
         raise ControllerError(
-            f"Refusing to remove modified path(s) (use --force to override):\n  - {details}"
+            format_force_override_error(
+                "Refusing to remove modified path(s) (use --force to override)",
+                errors,
+                "uninstall",
+                "expectations-ctl uninstall --force",
+            )
         )
 
     created_dirs = list(manifest.get("created_dirs", []))
@@ -1186,9 +1225,13 @@ def cmd_update(args: argparse.Namespace) -> int:
                 conflicts.append(f"Target [{entry.get('harness', 'unknown')}]: {err}")
 
         if conflicts:
-            details = "\n  - ".join(conflicts)
             raise ControllerError(
-                f"Refusing to update modified path(s) (use --force to override):\n  - {details}"
+                format_force_override_error(
+                    "Refusing to update modified path(s) (use --force to override)",
+                    conflicts,
+                    "update",
+                    "expectations-ctl update --force",
+                )
             )
 
         if args.dry_run:

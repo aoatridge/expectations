@@ -20,6 +20,8 @@ if [ "$IS_PIPED_SHELL" -eq 0 ] && [ -z "${EXPECTATIONS_RAW_BASE_URL:-}" ] && [ -
     if [ -f "$SCRIPT_DIR/bin/expectations-ctl" ] \
         && [ -f "$SCRIPT_DIR/VERSION" ] \
         && [ -f "$SCRIPT_DIR/skills/expectations/SKILL.md" ]; then
+        EXPECTATIONS_INSTALL_SOURCE_KIND="local_script"
+        export EXPECTATIONS_INSTALL_SOURCE_KIND
         exec python3 "$SCRIPT_DIR/bin/expectations-ctl" install "$@"
     fi
 fi
